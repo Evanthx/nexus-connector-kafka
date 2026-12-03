@@ -13,7 +13,7 @@ import (
 // Writes to the Kafka topics its Outbound Connector allows.
 var KafkaService = struct {
 	ServiceName string
-	// Write messages to a topic the Outbound Connector allows.
+	// Write one message to a topic the Outbound Connector allows.
 	Write nexus.OperationReference[WriteInput, WriteOutput]
 }{
 	ServiceName: "KafkaService",
@@ -24,11 +24,11 @@ var KafkaService = struct {
 // topic's messages.
 var KafkaMessageReceiver = struct {
 	ServiceName string
-	// Receive a batch of messages from one partition of the topic.
-	Receive nexus.OperationReference[ReceiveInput, ReceiveOutput]
+	// Receive one message from the topic.
+	Receive nexus.OperationReference[Record, ReceiveOutput]
 }{
 	ServiceName: "KafkaMessageReceiver",
-	Receive:     nexus.NewOperationReference[ReceiveInput, ReceiveOutput]("receive"),
+	Receive:     nexus.NewOperationReference[Record, ReceiveOutput]("receive"),
 }
 
 // Header is generated from the corresponding JSON Schema definition.
@@ -93,207 +93,6 @@ func (m Header) MarshalJSON() ([]byte, error) {
 	out := map[string]json.RawMessage{}
 	marshalField(out, "key", m.Key, &errs)
 	marshalField(out, "value", encodeBase64(m.Value), &errs)
-	if len(errs) > 0 {
-		return nil, newPayloadValidationError(errs)
-	}
-	return json.Marshal(out)
-}
-
-// Message A message to write.
-type Message struct {
-	// Key corresponds to the "key" JSON property.
-	Key []byte `json:"key,omitempty"`
-	// Value corresponds to the "value" JSON property.
-	Value []byte `json:"value"`
-	// Headers corresponds to the "headers" JSON property.
-	Headers []Header `json:"headers,omitempty"`
-}
-
-// Validate checks m against every constraint and returns a PayloadValidationError
-// listing any violations.
-func (m Message) Validate() error {
-	var errs []Violation
-	for i0, v0 := range m.Headers {
-		p0 := fmt.Sprintf("%s[%d]", "headers", i0)
-		mergeNested(&errs, p0, v0.Validate())
-	}
-	if len(errs) > 0 {
-		return newPayloadValidationError(errs)
-	}
-	return nil
-}
-
-// UnmarshalJSON parses data into m and validates it, returning a
-// PayloadValidationError listing any violations.
-func (m *Message) UnmarshalJSON(data []byte) error {
-	var all map[string]json.RawMessage
-	if err := json.Unmarshal(data, &all); err != nil {
-		return err
-	}
-	var errs []Violation
-	for k := range all {
-		switch k {
-		case "key", "value", "headers":
-		default:
-			errs = append(errs, Violation{memberPath(k), "unknown field"})
-		}
-	}
-	get := func(k string) *json.RawMessage {
-		if v, ok := all[k]; ok {
-			return &v
-		}
-		return nil
-	}
-	_ = get
-	if s, ok := parseStringField(get("key"), "key", false, false, &errs); ok {
-		if v, ok := decodeBase64("key", s, _nexgenJsonSchemaBase64ContentEncoding, &errs); ok {
-			m.Key = v
-		}
-	}
-	if s, ok := parseStringField(get("value"), "value", true, false, &errs); ok {
-		if v, ok := decodeBase64("value", s, _nexgenJsonSchemaBase64ContentEncoding, &errs); ok {
-			m.Value = v
-		}
-	}
-	if raw := get("headers"); raw == nil {
-	} else if isNull(*raw) {
-		errs = append(errs, Violation{"headers", "explicit null not allowed"})
-	} else {
-		var elems0 []json.RawMessage
-		if err := json.Unmarshal(*raw, &elems0); err != nil {
-			errs = append(errs, Violation{"headers", "expected array"})
-		} else {
-			m.Headers = make([]Header, 0, len(elems0))
-			for i0, e0 := range elems0 {
-				p0 := fmt.Sprintf("%s[%d]", "headers", i0)
-				if isNull(e0) {
-					errs = append(errs, Violation{p0, "explicit null not allowed"})
-					continue
-				}
-				var value0 Header
-				if err := json.Unmarshal(e0, &value0); err != nil {
-					mergeNested(&errs, p0, err)
-				} else {
-					m.Headers = append(m.Headers, value0)
-				}
-			}
-		}
-	}
-	if len(errs) > 0 {
-		return newPayloadValidationError(errs)
-	}
-	return nil
-}
-
-// MarshalJSON validates m, then serializes it to JSON, returning a
-// PayloadValidationError if validation fails.
-func (m Message) MarshalJSON() ([]byte, error) {
-	var errs []Violation
-	addViolations(&errs, m.Validate())
-	out := map[string]json.RawMessage{}
-	if m.Key != nil {
-		marshalField(out, "key", encodeBase64(m.Key), &errs)
-	}
-	marshalField(out, "value", encodeBase64(m.Value), &errs)
-	if m.Headers != nil {
-		marshalField(out, "headers", m.Headers, &errs)
-	}
-	if len(errs) > 0 {
-		return nil, newPayloadValidationError(errs)
-	}
-	return json.Marshal(out)
-}
-
-// ReceiveInput Messages from one partition, in offset order.
-type ReceiveInput struct {
-	// Records corresponds to the "records" JSON property.
-	Records []Record `json:"records"`
-}
-
-// Validate checks m against every constraint and returns a PayloadValidationError
-// listing any violations.
-func (m ReceiveInput) Validate() error {
-	var errs []Violation
-	for i0, v0 := range m.Records {
-		p0 := fmt.Sprintf("%s[%d]", "records", i0)
-		mergeNested(&errs, p0, v0.Validate())
-	}
-	if n := len(m.Records); n < 1 {
-		errs = append(errs, Violation{"records", fmt.Sprintf("must have at least 1 items, got %d", n)})
-	}
-	if len(errs) > 0 {
-		return newPayloadValidationError(errs)
-	}
-	return nil
-}
-
-// UnmarshalJSON parses data into m and validates it, returning a
-// PayloadValidationError listing any violations.
-func (m *ReceiveInput) UnmarshalJSON(data []byte) error {
-	var all map[string]json.RawMessage
-	if err := json.Unmarshal(data, &all); err != nil {
-		return err
-	}
-	var errs []Violation
-	for k := range all {
-		switch k {
-		case "records":
-		default:
-			errs = append(errs, Violation{memberPath(k), "unknown field"})
-		}
-	}
-	get := func(k string) *json.RawMessage {
-		if v, ok := all[k]; ok {
-			return &v
-		}
-		return nil
-	}
-	_ = get
-	if raw := get("records"); raw == nil {
-		errs = append(errs, Violation{"records", "required"})
-	} else if isNull(*raw) {
-		errs = append(errs, Violation{"records", "explicit null not allowed"})
-	} else {
-		var elems0 []json.RawMessage
-		if err := json.Unmarshal(*raw, &elems0); err != nil {
-			errs = append(errs, Violation{"records", "expected array"})
-		} else {
-			m.Records = make([]Record, 0, len(elems0))
-			for i0, e0 := range elems0 {
-				p0 := fmt.Sprintf("%s[%d]", "records", i0)
-				if isNull(e0) {
-					errs = append(errs, Violation{p0, "explicit null not allowed"})
-					continue
-				}
-				var value0 Record
-				if err := json.Unmarshal(e0, &value0); err != nil {
-					mergeNested(&errs, p0, err)
-				} else {
-					m.Records = append(m.Records, value0)
-				}
-			}
-			if n := len(elems0); n < 1 {
-				errs = append(errs, Violation{"records", fmt.Sprintf("must have at least 1 items, got %d", n)})
-			}
-		}
-	}
-	if len(errs) > 0 {
-		return newPayloadValidationError(errs)
-	}
-	return nil
-}
-
-// MarshalJSON validates m, then serializes it to JSON, returning a
-// PayloadValidationError if validation fails.
-func (m ReceiveInput) MarshalJSON() ([]byte, error) {
-	var errs []Violation
-	addViolations(&errs, m.Validate())
-	out := map[string]json.RawMessage{}
-	if m.Records == nil {
-		out["records"] = json.RawMessage("[]")
-	} else {
-		marshalField(out, "records", m.Records, &errs)
-	}
 	if len(errs) > 0 {
 		return nil, newPayloadValidationError(errs)
 	}
@@ -495,179 +294,17 @@ func (m Record) MarshalJSON() ([]byte, error) {
 	return json.Marshal(out)
 }
 
-// WriteFailure A message write didn't write.
-type WriteFailure struct {
-	// Index The message's position in the write's messages, from 0
-	Index int64 `json:"index"`
-	// Reason Kafka's error for the message, such as MESSAGE_TOO_LARGE
-	Reason string `json:"reason"`
-}
-
-// Validate checks m against every constraint and returns a PayloadValidationError
-// listing any violations.
-func (m WriteFailure) Validate() error {
-	var errs []Violation
-	if m.Index < -integerCap || m.Index > integerCap {
-		errs = append(errs, Violation{"index", "exceeds ±(2^53-1) integer cap"})
-	}
-	if len(errs) > 0 {
-		return newPayloadValidationError(errs)
-	}
-	return nil
-}
-
-// UnmarshalJSON parses data into m and validates it, returning a
-// PayloadValidationError listing any violations.
-func (m *WriteFailure) UnmarshalJSON(data []byte) error {
-	var all map[string]json.RawMessage
-	if err := json.Unmarshal(data, &all); err != nil {
-		return err
-	}
-	var errs []Violation
-	for k := range all {
-		switch k {
-		case "index", "reason":
-		default:
-			errs = append(errs, Violation{memberPath(k), "unknown field"})
-		}
-	}
-	get := func(k string) *json.RawMessage {
-		if v, ok := all[k]; ok {
-			return &v
-		}
-		return nil
-	}
-	_ = get
-	if v, ok := parseIntegerField(get("index"), "index", true, false, &errs); ok {
-		m.Index = v
-	}
-	if v, ok := parseStringField(get("reason"), "reason", true, false, &errs); ok {
-		m.Reason = v
-	}
-	if len(errs) > 0 {
-		return newPayloadValidationError(errs)
-	}
-	return nil
-}
-
-// MarshalJSON validates m, then serializes it to JSON, returning a
-// PayloadValidationError if validation fails.
-func (m WriteFailure) MarshalJSON() ([]byte, error) {
-	var errs []Violation
-	addViolations(&errs, m.Validate())
-	out := map[string]json.RawMessage{}
-	marshalField(out, "index", m.Index, &errs)
-	marshalField(out, "reason", m.Reason, &errs)
-	if len(errs) > 0 {
-		return nil, newPayloadValidationError(errs)
-	}
-	return json.Marshal(out)
-}
-
-// WriteFailures The details of a Rejected or PartlyWritten error from write: every
-// message that wasn't written, with why. Every message not listed was written.
-type WriteFailures struct {
-	// Failures corresponds to the "failures" JSON property.
-	Failures []WriteFailure `json:"failures"`
-}
-
-// Validate checks m against every constraint and returns a PayloadValidationError
-// listing any violations.
-func (m WriteFailures) Validate() error {
-	var errs []Violation
-	for i0, v0 := range m.Failures {
-		p0 := fmt.Sprintf("%s[%d]", "failures", i0)
-		mergeNested(&errs, p0, v0.Validate())
-	}
-	if n := len(m.Failures); n < 1 {
-		errs = append(errs, Violation{"failures", fmt.Sprintf("must have at least 1 items, got %d", n)})
-	}
-	if len(errs) > 0 {
-		return newPayloadValidationError(errs)
-	}
-	return nil
-}
-
-// UnmarshalJSON parses data into m and validates it, returning a
-// PayloadValidationError listing any violations.
-func (m *WriteFailures) UnmarshalJSON(data []byte) error {
-	var all map[string]json.RawMessage
-	if err := json.Unmarshal(data, &all); err != nil {
-		return err
-	}
-	var errs []Violation
-	for k := range all {
-		switch k {
-		case "failures":
-		default:
-			errs = append(errs, Violation{memberPath(k), "unknown field"})
-		}
-	}
-	get := func(k string) *json.RawMessage {
-		if v, ok := all[k]; ok {
-			return &v
-		}
-		return nil
-	}
-	_ = get
-	if raw := get("failures"); raw == nil {
-		errs = append(errs, Violation{"failures", "required"})
-	} else if isNull(*raw) {
-		errs = append(errs, Violation{"failures", "explicit null not allowed"})
-	} else {
-		var elems0 []json.RawMessage
-		if err := json.Unmarshal(*raw, &elems0); err != nil {
-			errs = append(errs, Violation{"failures", "expected array"})
-		} else {
-			m.Failures = make([]WriteFailure, 0, len(elems0))
-			for i0, e0 := range elems0 {
-				p0 := fmt.Sprintf("%s[%d]", "failures", i0)
-				if isNull(e0) {
-					errs = append(errs, Violation{p0, "explicit null not allowed"})
-					continue
-				}
-				var value0 WriteFailure
-				if err := json.Unmarshal(e0, &value0); err != nil {
-					mergeNested(&errs, p0, err)
-				} else {
-					m.Failures = append(m.Failures, value0)
-				}
-			}
-			if n := len(elems0); n < 1 {
-				errs = append(errs, Violation{"failures", fmt.Sprintf("must have at least 1 items, got %d", n)})
-			}
-		}
-	}
-	if len(errs) > 0 {
-		return newPayloadValidationError(errs)
-	}
-	return nil
-}
-
-// MarshalJSON validates m, then serializes it to JSON, returning a
-// PayloadValidationError if validation fails.
-func (m WriteFailures) MarshalJSON() ([]byte, error) {
-	var errs []Violation
-	addViolations(&errs, m.Validate())
-	out := map[string]json.RawMessage{}
-	if m.Failures == nil {
-		out["failures"] = json.RawMessage("[]")
-	} else {
-		marshalField(out, "failures", m.Failures, &errs)
-	}
-	if len(errs) > 0 {
-		return nil, newPayloadValidationError(errs)
-	}
-	return json.Marshal(out)
-}
-
-// WriteInput is generated from the corresponding JSON Schema definition.
+// WriteInput One message to write.
 type WriteInput struct {
 	// Topic The topic to write to. It must be one the Outbound Connector allows
 	// (KAFKA_TOPICS)
 	Topic string `json:"topic"`
-	// Messages corresponds to the "messages" JSON property.
-	Messages []Message `json:"messages"`
+	// Key Message key; leave it out for none
+	Key []byte `json:"key,omitempty"`
+	// Value corresponds to the "value" JSON property.
+	Value []byte `json:"value"`
+	// Headers corresponds to the "headers" JSON property.
+	Headers []Header `json:"headers,omitempty"`
 }
 
 // Validate checks m against every constraint and returns a PayloadValidationError
@@ -677,15 +314,9 @@ func (m WriteInput) Validate() error {
 	if n := utf8.RuneCountInString(m.Topic); n < 1 {
 		errs = append(errs, Violation{"topic", fmt.Sprintf("must have length >= 1, got %d", n)})
 	}
-	for i0, v0 := range m.Messages {
-		p0 := fmt.Sprintf("%s[%d]", "messages", i0)
+	for i0, v0 := range m.Headers {
+		p0 := fmt.Sprintf("%s[%d]", "headers", i0)
 		mergeNested(&errs, p0, v0.Validate())
-	}
-	if n := len(m.Messages); n < 1 {
-		errs = append(errs, Violation{"messages", fmt.Sprintf("must have at least 1 items, got %d", n)})
-	}
-	if n := len(m.Messages); n > 10000 {
-		errs = append(errs, Violation{"messages", fmt.Sprintf("must have at most 10000 items, got %d", n)})
 	}
 	if len(errs) > 0 {
 		return newPayloadValidationError(errs)
@@ -703,7 +334,7 @@ func (m *WriteInput) UnmarshalJSON(data []byte) error {
 	var errs []Violation
 	for k := range all {
 		switch k {
-		case "topic", "messages":
+		case "topic", "key", "value", "headers":
 		default:
 			errs = append(errs, Violation{memberPath(k), "unknown field"})
 		}
@@ -721,34 +352,37 @@ func (m *WriteInput) UnmarshalJSON(data []byte) error {
 			errs = append(errs, Violation{"topic", fmt.Sprintf("must have length >= 1, got %d", n)})
 		}
 	}
-	if raw := get("messages"); raw == nil {
-		errs = append(errs, Violation{"messages", "required"})
+	if s, ok := parseStringField(get("key"), "key", false, false, &errs); ok {
+		if v, ok := decodeBase64("key", s, _nexgenJsonSchemaBase64ContentEncoding, &errs); ok {
+			m.Key = v
+		}
+	}
+	if s, ok := parseStringField(get("value"), "value", true, false, &errs); ok {
+		if v, ok := decodeBase64("value", s, _nexgenJsonSchemaBase64ContentEncoding, &errs); ok {
+			m.Value = v
+		}
+	}
+	if raw := get("headers"); raw == nil {
 	} else if isNull(*raw) {
-		errs = append(errs, Violation{"messages", "explicit null not allowed"})
+		errs = append(errs, Violation{"headers", "explicit null not allowed"})
 	} else {
 		var elems0 []json.RawMessage
 		if err := json.Unmarshal(*raw, &elems0); err != nil {
-			errs = append(errs, Violation{"messages", "expected array"})
+			errs = append(errs, Violation{"headers", "expected array"})
 		} else {
-			m.Messages = make([]Message, 0, len(elems0))
+			m.Headers = make([]Header, 0, len(elems0))
 			for i0, e0 := range elems0 {
-				p0 := fmt.Sprintf("%s[%d]", "messages", i0)
+				p0 := fmt.Sprintf("%s[%d]", "headers", i0)
 				if isNull(e0) {
 					errs = append(errs, Violation{p0, "explicit null not allowed"})
 					continue
 				}
-				var value0 Message
+				var value0 Header
 				if err := json.Unmarshal(e0, &value0); err != nil {
 					mergeNested(&errs, p0, err)
 				} else {
-					m.Messages = append(m.Messages, value0)
+					m.Headers = append(m.Headers, value0)
 				}
-			}
-			if n := len(elems0); n < 1 {
-				errs = append(errs, Violation{"messages", fmt.Sprintf("must have at least 1 items, got %d", n)})
-			}
-			if n := len(elems0); n > 10000 {
-				errs = append(errs, Violation{"messages", fmt.Sprintf("must have at most 10000 items, got %d", n)})
 			}
 		}
 	}
@@ -765,10 +399,12 @@ func (m WriteInput) MarshalJSON() ([]byte, error) {
 	addViolations(&errs, m.Validate())
 	out := map[string]json.RawMessage{}
 	marshalField(out, "topic", m.Topic, &errs)
-	if m.Messages == nil {
-		out["messages"] = json.RawMessage("[]")
-	} else {
-		marshalField(out, "messages", m.Messages, &errs)
+	if m.Key != nil {
+		marshalField(out, "key", encodeBase64(m.Key), &errs)
+	}
+	marshalField(out, "value", encodeBase64(m.Value), &errs)
+	if m.Headers != nil {
+		marshalField(out, "headers", m.Headers, &errs)
 	}
 	if len(errs) > 0 {
 		return nil, newPayloadValidationError(errs)
@@ -776,18 +412,23 @@ func (m WriteInput) MarshalJSON() ([]byte, error) {
 	return json.Marshal(out)
 }
 
-// WriteOutput is generated from the corresponding JSON Schema definition.
+// WriteOutput Where Kafka wrote the message.
 type WriteOutput struct {
-	// Written corresponds to the "written" JSON property.
-	Written int64 `json:"written"`
+	// Partition corresponds to the "partition" JSON property.
+	Partition int64 `json:"partition"`
+	// Offset corresponds to the "offset" JSON property.
+	Offset int64 `json:"offset"`
 }
 
 // Validate checks m against every constraint and returns a PayloadValidationError
 // listing any violations.
 func (m WriteOutput) Validate() error {
 	var errs []Violation
-	if m.Written < -integerCap || m.Written > integerCap {
-		errs = append(errs, Violation{"written", "exceeds ±(2^53-1) integer cap"})
+	if m.Partition < -integerCap || m.Partition > integerCap {
+		errs = append(errs, Violation{"partition", "exceeds ±(2^53-1) integer cap"})
+	}
+	if m.Offset < -integerCap || m.Offset > integerCap {
+		errs = append(errs, Violation{"offset", "exceeds ±(2^53-1) integer cap"})
 	}
 	if len(errs) > 0 {
 		return newPayloadValidationError(errs)
@@ -805,7 +446,7 @@ func (m *WriteOutput) UnmarshalJSON(data []byte) error {
 	var errs []Violation
 	for k := range all {
 		switch k {
-		case "written":
+		case "partition", "offset":
 		default:
 			errs = append(errs, Violation{memberPath(k), "unknown field"})
 		}
@@ -817,8 +458,11 @@ func (m *WriteOutput) UnmarshalJSON(data []byte) error {
 		return nil
 	}
 	_ = get
-	if v, ok := parseIntegerField(get("written"), "written", true, false, &errs); ok {
-		m.Written = v
+	if v, ok := parseIntegerField(get("partition"), "partition", true, false, &errs); ok {
+		m.Partition = v
+	}
+	if v, ok := parseIntegerField(get("offset"), "offset", true, false, &errs); ok {
+		m.Offset = v
 	}
 	if len(errs) > 0 {
 		return newPayloadValidationError(errs)
@@ -832,7 +476,8 @@ func (m WriteOutput) MarshalJSON() ([]byte, error) {
 	var errs []Violation
 	addViolations(&errs, m.Validate())
 	out := map[string]json.RawMessage{}
-	marshalField(out, "written", m.Written, &errs)
+	marshalField(out, "partition", m.Partition, &errs)
+	marshalField(out, "offset", m.Offset, &errs)
 	if len(errs) > 0 {
 		return nil, newPayloadValidationError(errs)
 	}

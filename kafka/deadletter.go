@@ -20,8 +20,7 @@ const (
 // DeadLetter is rec as a record for the dead-letter topic: the same key, value, and headers, plus
 // headers saying where it came from and why it couldn't be delivered. A tombstone stays one.
 func DeadLetter(deadLetterTopic string, rec kafkaapi.Record, group string, reason error) *kgo.Record {
-	m := kafkaapi.Message{Key: rec.Key, Value: rec.Value, Headers: rec.Headers}
-	dl := ToKafkaRecord(deadLetterTopic, m,
+	dl := ToKafkaRecord(deadLetterTopic, rec.Key, rec.Value, rec.Headers,
 		kgo.RecordHeader{Key: DeadLetterReasonHeader, Value: []byte(reason.Error())},
 		kgo.RecordHeader{Key: DeadLetterSourceHeader, Value: fmt.Appendf(nil, "%s/%d/%d", rec.Topic, rec.Partition, rec.Offset)},
 		kgo.RecordHeader{Key: DeadLetterGroupHeader, Value: []byte(group)},

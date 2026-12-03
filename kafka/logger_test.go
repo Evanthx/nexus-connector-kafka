@@ -75,9 +75,7 @@ func TestGroupMember_LogsAssignedPartitions(t *testing.T) {
 	cfg := newCluster(t)
 	m := newMember(t, cfg, "g")
 	produce(t, cfg, 1, "one")
-	b, err := m.Next(context.Background(), 1, 0)
-	require.NoError(t, err)
-	require.NoError(t, m.Commit(context.Background(), b))
+	require.NoError(t, m.Commit(context.Background(), next(t, m)))
 	require.Equal(t, []int32{0, 1, 2}, m.Partitions())
 	require.Contains(t, buf.String(), "The consumer group gave this Inbound Connector partitions")
 }

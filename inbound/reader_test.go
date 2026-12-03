@@ -17,7 +17,6 @@ import (
 	"github.com/temporalio/nexus-connector-kafka/kafka"
 	"github.com/temporalio/nexus-connector-kafka/nexus-connector-shared/nexussend"
 	"github.com/temporalio/nexus-connector-kafka/nexus-connector-shared/settings"
-	"github.com/temporalio/nexus-connector-kafka/setup"
 	"github.com/temporalio/nexus-connector-kafka/test/testenv"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -26,13 +25,13 @@ import (
 
 // fakeStarter records each start. fail, if set, decides an attempt's error.
 type fakeStarter struct {
-	mu       sync.Mutex
-	started  []kafkaapi.Record   // every record started, in start order
-	batches  [][]kafkaapi.Record // each start's records
-	ids      []string            // each start's operation ID
-	attempts map[string]int
-	fail     func(input kafkaapi.ReceiveInput, attempt int) error
-	notify   chan struct{}
+	mu        sync.Mutex
+	started   []kafkaapi.Record // every record started, in start order
+	ids       []string          // each start's operation ID
+	summaries []string          // each start's summary
+	attempts  map[string]int
+	fail      func(rec kafkaapi.Record, attempt int) error
+	notify    chan struct{}
 }
 
 func newFakeStarter() *fakeStarter {
@@ -40,18 +39,18 @@ func newFakeStarter() *fakeStarter {
 }
 
 func (f *fakeStarter) Send(_ context.Context, op nexussend.Operation) error {
-	id, input := op.ID, op.Input.(kafkaapi.ReceiveInput)
+	id, rec := op.ID, op.Input.(kafkaapi.Record)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.attempts[id]++
 	if f.fail != nil {
-		if err := f.fail(input, f.attempts[id]); err != nil {
+		if err := f.fail(rec, f.attempts[id]); err != nil {
 			return err
 		}
 	}
-	f.started = append(f.started, input.Records...)
-	f.batches = append(f.batches, input.Records)
+	f.started = append(f.started, rec)
 	f.ids = append(f.ids, id)
+	f.summaries = append(f.summaries, op.Summary)
 	f.notify <- struct{}{}
 	return nil
 }
@@ -126,7 +125,7 @@ type running struct {
 
 // startInbound starts an Inbound Connector for group with starter, retrying as the real one does,
 // and stops it when the test ends. options, if any, change the Inbound Connector before it starts.
-func startInbound(t *testing.T, cfg kafka.Config, group string, starter nexussend.Sender, maxInputBytes int, options ...func(*reader)) running {
+func startInbound(t *testing.T, cfg kafka.Config, group string, starter nexussend.Sender, options ...func(*reader)) running {
 	t.Helper()
 	member, err := kafka.NewGroupMember(cfg, testenv.Topic, group, kafka.StartFromOldest)
 	require.NoError(t, err)
@@ -140,9 +139,6 @@ func startInbound(t *testing.T, cfg kafka.Config, group string, starter nexussen
 		topic:           testenv.Topic,
 		group:           group,
 		deadLetterTopic: testenv.DeadLetterTopic,
-		batchSize:       10,
-		timeLimit:       0,
-		maxInputBytes:   maxInputBytes,
 		logger:          slog.Default(),
 		retryDelay:      func(int) time.Duration { return 10 * time.Millisecond },
 	}
@@ -165,8 +161,6 @@ func startInbound(t *testing.T, cfg kafka.Config, group string, starter nexussen
 	return r
 }
 
-const bigEnough = 2 * 1024 * 1024
-
 // source is the Inbound Connector's source key for group, as main works it out.
 func source(t *testing.T, cfg kafka.Config, group string) string {
 	t.Helper()
@@ -175,20 +169,20 @@ func source(t *testing.T, cfg kafka.Config, group string) string {
 	return sourceKey(id, testenv.Topic, group)
 }
 
-// opID is the operation ID for group "g" and the records of partition from first to last.
-func opID(t *testing.T, cfg kafka.Config, partition, first, last int64) string {
+// opID is the operation ID for group "g" and the message at partition and offset.
+func opID(t *testing.T, cfg kafka.Config, partition, offset int64) string {
 	t.Helper()
-	return operationID(source(t, cfg, "g"), []kafkaapi.Record{{Partition: partition, Offset: first}, {Partition: partition, Offset: last}})
+	return fmt.Sprintf("kafka-%s-%d-%d", source(t, cfg, "g"), partition, offset)
 }
 
-// Each partition's part of a batch is one operation, named by its offsets, and within a partition
-// messages start in order.
-func TestInbound_DeliversEachPartitionInOrder(t *testing.T) {
+// Each message is its own operation, with the ID kafka-<source>-<partition>-<offset> and a summary
+// saying where it came from, and within a partition messages start in order.
+func TestInbound_OneOperationPerMessageInOrder(t *testing.T) {
 	cfg := testenv.Kafka(t)
 	produce(t, cfg, 0, "a0", "a1", "a2", "a3")
 	produce(t, cfg, 1, "b0", "b1")
 	starter := newFakeStarter()
-	startInbound(t, cfg, "g", starter, bigEnough)
+	startInbound(t, cfg, "g", starter)
 	starter.waitFor(t, 6)
 
 	var a, b []string
@@ -203,113 +197,67 @@ func TestInbound_DeliversEachPartitionInOrder(t *testing.T) {
 	require.Equal(t, []string{"b0", "b1"}, b)
 	starter.mu.Lock()
 	defer starter.mu.Unlock()
-	require.Contains(t, starter.ids, opID(t, cfg, 0, 0, 3))
-	require.Contains(t, starter.ids, opID(t, cfg, 1, 0, 1))
-	for i, batch := range starter.batches {
-		require.Equal(t, operationID(source(t, cfg, "g"), batch), starter.ids[i])
-		for _, rec := range batch {
-			require.Equal(t, batch[0].Partition, rec.Partition, "a batch holds one partition")
-		}
+	require.Len(t, starter.ids, 6, "one operation per message")
+	for i, rec := range starter.started {
+		require.Equal(t, opID(t, cfg, rec.Partition, rec.Offset), starter.ids[i], string(rec.Value))
+		require.Equal(t, fmt.Sprintf("Kafka %s/%d/%d", testenv.Topic, rec.Partition, rec.Offset), starter.summaries[i])
+		require.Equal(t, testenv.Topic, rec.Topic)
 	}
+	require.Contains(t, starter.ids, opID(t, cfg, 0, 3))
+	require.Contains(t, starter.ids, opID(t, cfg, 1, 1))
 }
 
-// A partition's records are split into as few operations as fit the input size limit.
-func TestInbound_SplitsBatchesToFitTheInputLimit(t *testing.T) {
-	cfg := testenv.Kafka(t)
-	value := strings.Repeat("x", 300)
-	produce(t, cfg, 0, value, value, value, value, value)
-	// Room for two records; timestamps vary in length by a few bytes, far less than half a record.
-	recSize := kafka.EncodedSize(kafkaapi.Record{Topic: "events", Timestamp: "2026-10-23T00:00:00.123456789Z", Value: []byte(value)})
-	starter := newFakeStarter()
-	startInbound(t, cfg, "g", starter, inputOverhead+2*recSize+recSize/2)
-	starter.waitFor(t, 5)
-
-	starter.mu.Lock()
-	defer starter.mu.Unlock()
-	var offsets []int64
-	for _, batch := range starter.batches {
-		require.LessOrEqual(t, len(batch), 2)
-		for _, rec := range batch {
-			offsets = append(offsets, rec.Offset)
-		}
-	}
-	require.Equal(t, []int64{0, 1, 2, 3, 4}, offsets)
-	require.Contains(t, starter.ids, opID(t, cfg, 0, 0, 1))
-}
-
-// A delivered batch is committed: an Inbound Connector started later for the group delivers only
+// A delivered message is committed: an Inbound Connector started later for the group delivers only
 // new messages.
 func TestInbound_RestartDoesNotRedeliver(t *testing.T) {
 	cfg := testenv.Kafka(t)
 	produce(t, cfg, 0, "m0", "m1")
 	first := newFakeStarter()
-	r := startInbound(t, cfg, "g", first, bigEnough)
+	r := startInbound(t, cfg, "g", first)
 	first.waitFor(t, 2)
 	r.stop()
 
 	produce(t, cfg, 0, "m2")
 	second := newFakeStarter()
-	startInbound(t, cfg, "g", second, bigEnough)
+	startInbound(t, cfg, "g", second)
 	second.waitFor(t, 1)
 	// Anything redelivered would arrive with m2.
 	require.Never(t, func() bool { return len(second.values()) > 1 }, time.Second, 50*time.Millisecond)
 	require.Equal(t, []string{"m2"}, second.values())
 }
 
-// An Inbound Connector stopped mid-batch commits nothing, so the next one delivers the whole batch
-// again. If the batch is the same, so is its operation ID: the operation already started matches.
-func TestInbound_UncommittedBatchIsDeliveredAgainWithTheSameID(t *testing.T) {
+// An Inbound Connector reads one message at a time: while the first can't be delivered, the next
+// isn't tried. Stopped then, it commits nothing, so the next one delivers that message again, with
+// the same operation ID, so the operation already started matches.
+func TestInbound_UncommittedMessageIsDeliveredAgainWithTheSameID(t *testing.T) {
 	cfg := testenv.Kafka(t)
 	produce(t, cfg, 0, "m0", "m1", "m2")
 	stuck := newFakeStarter()
-	stuck.fail = func(kafkaapi.ReceiveInput, int) error { return errors.New("unavailable") }
-	r := startInbound(t, cfg, "g", stuck, bigEnough)
-	id := opID(t, cfg, 0, 0, 2)
+	stuck.fail = func(kafkaapi.Record, int) error { return errors.New("unavailable") }
+	r := startInbound(t, cfg, "g", stuck)
+	id := opID(t, cfg, 0, 0)
 	require.Eventually(t, func() bool {
 		stuck.mu.Lock()
 		defer stuck.mu.Unlock()
-		return stuck.attempts[id] > 0
+		return stuck.attempts[id] > 1
 	}, 30*time.Second, 10*time.Millisecond)
 	r.stop()
+	stuck.mu.Lock()
+	require.Len(t, stuck.attempts, 1, "only the first message was tried: %v", stuck.attempts)
+	stuck.mu.Unlock()
 
 	again := newFakeStarter()
-	startInbound(t, cfg, "g", again, bigEnough)
+	startInbound(t, cfg, "g", again)
 	again.waitFor(t, 3)
 	require.Equal(t, []string{"m0", "m1", "m2"}, again.values())
-	require.Equal(t, []string{opID(t, cfg, 0, 0, 2)}, again.ids)
+	require.Equal(t, []string{opID(t, cfg, 0, 0), opID(t, cfg, 0, 1), opID(t, cfg, 0, 2)}, again.ids)
 }
 
-// The duplicate the README warns about: a batch delivered again can end at a different offset,
-// so it gets a different operation ID and its messages start a second operation.
-func TestInbound_RedeliveredBatchWithMoreMessagesIsANewOperation(t *testing.T) {
-	cfg := testenv.Kafka(t)
-	produce(t, cfg, 0, "m0", "m1")
-	produce(t, cfg, 1, "other")
-	// Partition 0's operation starts; partition 1's never does, so the batch isn't committed.
-	stuck := newFakeStarter()
-	stuck.fail = func(input kafkaapi.ReceiveInput, _ int) error {
-		if input.Records[0].Partition == 1 {
-			return errors.New("unavailable")
-		}
-		return nil
-	}
-	r := startInbound(t, cfg, "g", stuck, bigEnough)
-	stuck.waitFor(t, 2)
-	r.stop()
-	require.Equal(t, []string{opID(t, cfg, 0, 0, 1)}, stuck.ids)
-
-	produce(t, cfg, 0, "m2")
-	again := newFakeStarter()
-	startInbound(t, cfg, "g", again, bigEnough)
-	again.waitFor(t, 4)
-	require.Contains(t, again.ids, opID(t, cfg, 0, 0, 2))
-	require.Subset(t, again.values(), []string{"m0", "m1"}, "m0 and m1 are delivered a second time")
-}
-
-// A batch that can't be delivered doesn't hold up a rebalance: when another Inbound Connector joins
-// the group, the stuck one gives up its batch without committing it, so the partitions it hands
-// over are delivered by the newcomer and the ones it keeps are delivered again, not skipped.
-func TestInbound_StuckBatchDoesNotBlockARebalance(t *testing.T) {
+// A message that can't be delivered doesn't hold up a rebalance: when another Inbound Connector
+// joins the group, the stuck one releases its message without committing it, so the partitions it
+// hands over are delivered by the newcomer and the ones it keeps are delivered again, not skipped.
+// The released message is delivered with the operation ID it was first tried with.
+func TestInbound_StuckMessageDoesNotBlockARebalance(t *testing.T) {
 	cfg := testenv.Kafka(t)
 	produce(t, cfg, 0, "a0", "a1")
 	produce(t, cfg, 1, "b0", "b1")
@@ -317,21 +265,21 @@ func TestInbound_StuckBatchDoesNotBlockARebalance(t *testing.T) {
 	var down atomic.Bool
 	down.Store(true)
 	stuck := newFakeStarter()
-	stuck.fail = func(kafkaapi.ReceiveInput, int) error {
+	stuck.fail = func(kafkaapi.Record, int) error {
 		if down.Load() {
 			return errors.New("unavailable")
 		}
 		return nil
 	}
-	startInbound(t, cfg, "g", stuck, bigEnough)
+	startInbound(t, cfg, "g", stuck)
 	require.Eventually(t, func() bool {
 		stuck.mu.Lock()
 		defer stuck.mu.Unlock()
 		return len(stuck.attempts) > 0
-	}, 30*time.Second, 10*time.Millisecond, "the first Inbound Connector has a batch")
+	}, 30*time.Second, 10*time.Millisecond, "the first Inbound Connector has a message")
 
 	newcomer := newFakeStarter()
-	startInbound(t, cfg, "g", newcomer, bigEnough)
+	startInbound(t, cfg, "g", newcomer)
 	// Kafka's default rebalance timeout is a minute; a blocked rebalance would take that long.
 	newcomer.waitFor(t, 2)
 
@@ -345,6 +293,23 @@ func TestInbound_StuckBatchDoesNotBlockARebalance(t *testing.T) {
 		}
 		return true
 	}, 30*time.Second, 50*time.Millisecond, "every message is delivered by one Inbound Connector or the other")
+
+	// Every operation is named by its message, whichever Inbound Connector started it; so the
+	// message the stuck one first tried, released and read again, kept its ID.
+	var ids []string
+	for _, f := range []*fakeStarter{stuck, newcomer} {
+		f.mu.Lock()
+		for i, rec := range f.started {
+			require.Equal(t, opID(t, cfg, rec.Partition, rec.Offset), f.ids[i])
+		}
+		ids = append(ids, f.ids...)
+		f.mu.Unlock()
+	}
+	stuck.mu.Lock()
+	defer stuck.mu.Unlock()
+	for id := range stuck.attempts {
+		require.Contains(t, ids, id, "a message tried while stuck was started with the same ID")
+	}
 }
 
 // Errors other than an undeliverable message are retried until the start succeeds.
@@ -352,15 +317,15 @@ func TestInbound_RetriesUntilStarted(t *testing.T) {
 	cfg := testenv.Kafka(t)
 	produce(t, cfg, 0, "m0")
 	starter := newFakeStarter()
-	starter.fail = func(_ kafkaapi.ReceiveInput, attempt int) error {
+	starter.fail = func(_ kafkaapi.Record, attempt int) error {
 		if attempt < 3 {
 			return errors.New("unavailable")
 		}
 		return nil
 	}
-	startInbound(t, cfg, "g", starter, bigEnough)
+	startInbound(t, cfg, "g", starter)
 	starter.waitFor(t, 1)
-	require.Equal(t, 3, starter.attempts[opID(t, cfg, 0, 0, 0)])
+	require.Equal(t, 3, starter.attempts[opID(t, cfg, 0, 0)])
 }
 
 // Messages the server refuses go to the dead-letter topic, with headers saying where each came
@@ -370,20 +335,21 @@ func TestInbound_UndeliverableGoesToTheDeadLetterTopic(t *testing.T) {
 	produce(t, cfg, 0, "bad0", "bad1")
 	produce(t, cfg, 1, "good")
 	starter := newFakeStarter()
-	starter.fail = func(input kafkaapi.ReceiveInput, _ int) error {
-		if input.Records[0].Partition == 0 {
+	starter.fail = func(rec kafkaapi.Record, _ int) error {
+		if rec.Partition == 0 {
 			return fmt.Errorf("%w: input exceeds size limit", nexussend.ErrTooLarge)
 		}
 		return nil
 	}
-	r := startInbound(t, cfg, "g", starter, bigEnough)
+	r := startInbound(t, cfg, "g", starter)
 	starter.waitFor(t, 1)
 	require.Equal(t, []string{"good"}, starter.values())
 
 	dls := deadLetters(t, cfg, 2)
 	require.Len(t, dls, 2)
 	starter.mu.Lock()
-	require.Equal(t, 1, starter.attempts[opID(t, cfg, 0, 0, 1)], "an undeliverable batch isn't retried")
+	require.Equal(t, 1, starter.attempts[opID(t, cfg, 0, 0)], "an undeliverable message isn't retried")
+	require.Equal(t, 1, starter.attempts[opID(t, cfg, 0, 1)], "an undeliverable message isn't retried")
 	starter.mu.Unlock()
 	for i, dl := range dls {
 		require.Equal(t, fmt.Sprintf("bad%d", i), string(dl.Value))
@@ -399,37 +365,19 @@ func TestInbound_UndeliverableGoesToTheDeadLetterTopic(t *testing.T) {
 	r.stop()
 	produce(t, cfg, 0, "after")
 	next := newFakeStarter()
-	startInbound(t, cfg, "g", next, bigEnough)
+	startInbound(t, cfg, "g", next)
 	next.waitFor(t, 1)
 	require.Equal(t, []string{"after"}, next.values(), "the dead-lettered messages were committed past")
 }
 
-// Messages the server refuses as too large together are split until each part is accepted, so
-// none of them goes to the dead-letter topic.
-func TestInbound_RefusedPartIsSplit(t *testing.T) {
-	cfg := testenv.Kafka(t)
-	produce(t, cfg, 0, "m0", "m1", "m2", "m3")
-	starter := newFakeStarter()
-	starter.fail = func(input kafkaapi.ReceiveInput, _ int) error {
-		if len(input.Records) > 1 {
-			return fmt.Errorf("%w: input exceeds size limit", nexussend.ErrTooLarge)
-		}
-		return nil
-	}
-	startInbound(t, cfg, "g", starter, bigEnough)
-	starter.waitFor(t, 4)
-	require.Equal(t, []string{"m0", "m1", "m2", "m3"}, starter.values(), "delivered in order")
-	require.Equal(t, []string{opID(t, cfg, 0, 0, 0), opID(t, cfg, 0, 1, 1), opID(t, cfg, 0, 2, 2), opID(t, cfg, 0, 3, 3)}, starter.ids)
-}
-
-// The topic's identity is asked for every batch, so a topic deleted and created again while the
+// The topic's identity is asked for every message, so a topic deleted and created again while the
 // Inbound Connector runs gets operation IDs of its own.
-func TestInbound_IdentityIsCheckedForEveryBatch(t *testing.T) {
+func TestInbound_IdentityIsCheckedForEveryMessage(t *testing.T) {
 	cfg := testenv.Kafka(t)
 	var current atomic.Value
 	current.Store(kafka.TopicIdentity{Cluster: "c", TopicID: "first"})
 	starter := newFakeStarter()
-	startInbound(t, cfg, "g", starter, bigEnough, func(rd *reader) {
+	startInbound(t, cfg, "g", starter, func(rd *reader) {
 		rd.identify = func(context.Context) (kafka.TopicIdentity, error) { return current.Load().(kafka.TopicIdentity), nil }
 	})
 
@@ -442,7 +390,8 @@ func TestInbound_IdentityIsCheckedForEveryBatch(t *testing.T) {
 
 	starter.mu.Lock()
 	defer starter.mu.Unlock()
-	require.Equal(t, operationID(sourceKey(second, testenv.Topic, "g"), starter.batches[1]), starter.ids[1])
+	require.Equal(t, operationID(sourceKey(kafka.TopicIdentity{Cluster: "c", TopicID: "first"}, testenv.Topic, "g"), starter.started[0]), starter.ids[0])
+	require.Equal(t, operationID(sourceKey(second, testenv.Topic, "g"), starter.started[1]), starter.ids[1])
 }
 
 // With deleteDeadLetters, a message that can't be delivered is deleted: nothing is written, and
@@ -451,13 +400,13 @@ func TestInbound_DeleteDeadLetters(t *testing.T) {
 	cfg := testenv.Kafka(t)
 	produce(t, cfg, 0, "bad", "good")
 	starter := newFakeStarter()
-	starter.fail = func(input kafkaapi.ReceiveInput, _ int) error {
-		if string(input.Records[0].Value) == "bad" {
+	starter.fail = func(rec kafkaapi.Record, _ int) error {
+		if string(rec.Value) == "bad" {
 			return fmt.Errorf("%w: input exceeds size limit", nexussend.ErrTooLarge)
 		}
 		return nil
 	}
-	r := startInbound(t, cfg, "g", starter, bigEnough, func(rd *reader) {
+	r := startInbound(t, cfg, "g", starter, func(rd *reader) {
 		rd.deleteDeadLetters = true
 		rd.deadLetters = failingWriter{t}
 	})
@@ -468,7 +417,7 @@ func TestInbound_DeleteDeadLetters(t *testing.T) {
 	r.stop()
 	produce(t, cfg, 0, "after")
 	next := newFakeStarter()
-	startInbound(t, cfg, "g", next, bigEnough)
+	startInbound(t, cfg, "g", next)
 	next.waitFor(t, 1)
 	require.Equal(t, []string{"after"}, next.values(), "the deleted message was committed past")
 }
@@ -476,31 +425,18 @@ func TestInbound_DeleteDeadLetters(t *testing.T) {
 // failingWriter fails the test if anything is written to the dead-letter topic.
 type failingWriter struct{ t *testing.T }
 
-func (w failingWriter) Write(context.Context, ...*kgo.Record) error {
+func (w failingWriter) Write(context.Context, *kgo.Record) error {
 	w.t.Error("wrote to the dead-letter topic")
 	return nil
 }
 
-// A message too large to be an operation's input goes to the dead-letter topic without a start,
-// and no operation spans it: the messages on either side of it start separate operations.
-func TestInbound_OversizedMessageGoesToTheDeadLetterTopic(t *testing.T) {
-	cfg := testenv.Kafka(t)
-	produce(t, cfg, 0, "small0", strings.Repeat("x", 500), "small1")
-	starter := newFakeStarter()
-	startInbound(t, cfg, "g", starter, 400)
-	starter.waitFor(t, 2)
-	require.Equal(t, []string{"small0", "small1"}, starter.values())
-	require.Equal(t, []string{opID(t, cfg, 0, 0, 0), opID(t, cfg, 0, 2, 2)}, starter.ids)
-
-	dls := deadLetters(t, cfg, 1)
-	require.Len(t, dls, 1)
-	require.Len(t, dls[0].Value, 500)
-}
-
 func TestOperationID(t *testing.T) {
-	recs := []kafkaapi.Record{{Partition: 2, Offset: 41}, {Partition: 2, Offset: 45}}
-	require.Equal(t, "kafka-src-2-41-45", operationID("src", recs))
-	require.Equal(t, "kafka-src-2-41-41", operationID("src", recs[:1]))
+	rec := kafkaapi.Record{Topic: "orders", Partition: 2, Offset: 41, Value: []byte("v")}
+	require.Equal(t, "kafka-src-2-41", operationID("src", rec))
+	again := kafkaapi.Record{Topic: "orders", Partition: 2, Offset: 41, Value: []byte("v"), Timestamp: "later"}
+	require.Equal(t, operationID("src", rec), operationID("src", again), "a message read again gets the same ID")
+	require.NotEqual(t, operationID("src", rec), operationID("src", kafkaapi.Record{Partition: 2, Offset: 42}))
+	require.NotEqual(t, operationID("src", rec), operationID("src", kafkaapi.Record{Partition: 3, Offset: 41}))
 }
 
 // The source key is stable, and differs for every part of the source, including names that
@@ -554,11 +490,9 @@ func TestConfigFrom(t *testing.T) {
 	require.Equal(t, "events-reader", r.Group)
 	require.Equal(t, "ep", r.Endpoint)
 	require.Equal(t, "events-dlq", r.DeadLetterTopic)
-	require.Equal(t, 100, r.BatchSize)
 	require.Equal(t, 24*time.Hour, r.OperationTimeout)
 	require.Equal(t, kafkaapi.KafkaMessageReceiver.ServiceName, r.Service)
 	require.Equal(t, kafkaapi.KafkaMessageReceiver.Receive.Name(), r.Operation)
-	require.Equal(t, setup.DefaultMaxInputBytes, r.MaxInputBytes)
 	require.Equal(t, "INBOUND_CONFIG", cfg.source)
 	require.Equal(t, 5*time.Minute, cfg.statusInterval)
 
@@ -574,9 +508,9 @@ func TestConfigFrom(t *testing.T) {
 func TestReport(t *testing.T) {
 	env := inboundEnv(settings.Map{
 		"KAFKA_USERNAME": "connector", "KAFKA_PASSWORD": "secret-password",
-		"INBOUND_CONFIG": `{"defaults": {"batchSize": 10, "service": "KafkaMessageReceiver", "operation": "receive"}, "routes": [
+		"INBOUND_CONFIG": `{"defaults": {"maxMessagesPerMinute": 600, "service": "KafkaMessageReceiver", "operation": "receive"}, "routes": [
 			{"topic": "events", "endpoint": "ep", "group": "eg", "deadLetterTopic": "events-dlq"},
-			{"topic": "orders", "endpoint": "op", "group": "og", "deleteDeadLetters": true, "batchSize": 1}]}`,
+			{"topic": "orders", "endpoint": "op", "group": "og", "deleteDeadLetters": true, "maxMessagesPerMinute": 60}]}`,
 	})
 	cfg, err := configFrom(env)
 	require.NoError(t, err)
@@ -586,8 +520,11 @@ func TestReport(t *testing.T) {
 	require.Regexp(t, `routes +INBOUND_CONFIG\n`, report)
 	require.Contains(t, report, "Route 0: events")
 	require.Contains(t, report, "Route 1: orders")
-	require.Regexp(t, `batchSize +10 \(from defaults\)`, report)
-	require.Regexp(t, `batchSize +1\n`, report)
+	require.Regexp(t, `maxMessagesPerMinute +600 \(from defaults\)`, report)
+	require.Regexp(t, `maxMessagesPerMinute +60\n`, report)
+	for _, gone := range []string{"batchSize", "batchTimeLimit", "maxInputBytes"} {
+		require.NotContains(t, report, gone)
+	}
 	require.Regexp(t, `startFrom +oldest \(default\)`, report)
 	require.Regexp(t, `group +eg\n`, report)
 	require.Regexp(t, `group +og\n`, report)
@@ -595,7 +532,10 @@ func TestReport(t *testing.T) {
 	require.Regexp(t, `operation +receive \(from defaults\)`, report)
 	require.Contains(t, report, `Topic "events": Send messages that can't be delivered to the topic "events-dlq".`)
 	require.Contains(t, report, `Topic "orders": Delete messages that can't be delivered`)
-	require.Contains(t, report, `Topic "events": After a crash or a rebalance, a message can be delivered twice`)
+	require.Contains(t, report, `Topic "events": Read one message at a time and start one standalone Nexus operation for it, `+
+		`KafkaMessageReceiver/receive through the endpoint "ep", allowed 24h0m0s to complete, then commit it.`)
+	require.Contains(t, report, `Topic "events": A message read again after a crash or a rebalance gets the same operation ID, `+
+		`so it is never delivered to two operations.`)
 	require.Contains(t, report, "INBOUND_STATUS_INTERVAL")
 	require.Contains(t, report, "KAFKA_CLIENT_LOG_LEVEL")
 }
@@ -628,7 +568,7 @@ func TestReportStatus(t *testing.T) {
 	}
 }
 
-// No status line while batches are being delivered.
+// No status line while messages are being delivered.
 func TestReportStatus_QuietWhileDelivering(t *testing.T) {
 	var buf syncBuffer
 	r := &reader{statusInterval: 50 * time.Millisecond, partitions: func() []int32 { return []int32{0} }, logger: slog.New(slog.NewTextHandler(&buf, nil))}
@@ -669,50 +609,17 @@ func (s *syncBuffer) String() string {
 	return s.b.String()
 }
 
-// In ordered mode, an operation that failed was delivered: it isn't started again, nothing goes to
-// the dead-letter topic, and the partition carries on past it.
-func TestInbound_FailedOperationIsCommittedNotDeadLettered(t *testing.T) {
-	cfg := testenv.Kafka(t)
-	produce(t, cfg, 0, "bad0", "bad1")
-	produce(t, cfg, 1, "good")
-	starter := newFakeStarter()
-	starter.fail = func(input kafkaapi.ReceiveInput, _ int) error {
-		if input.Records[0].Partition == 0 {
-			return fmt.Errorf("%w: bad message (type: Transient, retryable: true)", nexussend.ErrFailed)
-		}
-		return nil
-	}
-	r := startInbound(t, cfg, "g", starter, bigEnough, func(rd *reader) { rd.deadLetters = failingWriter{t} })
-	starter.waitFor(t, 1)
-	require.Eventually(t, func() bool {
-		starter.mu.Lock()
-		defer starter.mu.Unlock()
-		return starter.attempts[opID(t, cfg, 0, 0, 1)] == 1
-	}, 10*time.Second, 50*time.Millisecond)
-	require.Empty(t, deadLetters(t, cfg, 1), "nothing reaches the dead-letter topic")
-	starter.mu.Lock()
-	require.Equal(t, 1, starter.attempts[opID(t, cfg, 0, 0, 1)], "a failure isn't started again, even a retryable one")
-	starter.mu.Unlock()
-
-	r.stop()
-	produce(t, cfg, 0, "after")
-	next := newFakeStarter()
-	startInbound(t, cfg, "g", next, bigEnough)
-	next.waitFor(t, 1)
-	require.Equal(t, []string{"after"}, next.values(), "the failed operation's messages were committed past")
-}
-
-// While a batch is being delivered, such as ordered mode waiting for a long operation, the status
-// line says so instead of "Waiting for messages".
+// While a message is being delivered, such as retrying a start or waiting for the rate limit, the
+// status line says so instead of "Waiting for messages".
 func TestReportStatus_StillDelivering(t *testing.T) {
 	var buf syncBuffer
 	r := &reader{topic: "events", statusInterval: 20 * time.Millisecond, partitions: func() []int32 { return []int32{0} }, logger: slog.New(slog.NewTextHandler(&buf, nil))}
 	r.lastDelivered.Store(time.Now().Add(-time.Hour).UnixNano())
-	r.batchStarted.Store(time.Now().Add(-time.Minute).UnixNano())
+	r.deliveryStarted.Store(time.Now().Add(-time.Minute).UnixNano())
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go r.reportStatus(ctx)
-	require.Eventually(t, func() bool { return strings.Contains(buf.String(), "Still delivering a batch") }, 2*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return strings.Contains(buf.String(), "Still delivering a message") }, 2*time.Second, 10*time.Millisecond)
 	require.NotContains(t, buf.String(), "Waiting for messages")
 }
 
@@ -729,8 +636,6 @@ func newRouteReader(t *testing.T, cfg kafka.Config, topic, group string, sender 
 		topic:             topic,
 		group:             group,
 		deleteDeadLetters: true,
-		batchSize:         10,
-		maxInputBytes:     bigEnough,
 		logger:            slog.Default().With("topic", topic),
 		retryDelay:        func(int) time.Duration { return 10 * time.Millisecond },
 		partitions:        member.Partitions,

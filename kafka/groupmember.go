@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"slices"
 	"sync"
-	"time"
 
 	"github.com/temporalio/nexus-connector-kafka/generated/kafkaapi"
 	"github.com/twmb/franz-go/pkg/kadm"
@@ -20,10 +19,10 @@ import (
 // partitions among the group's members, so running more members spreads the load, up to one per
 // partition.
 //
-// Nothing is committed until Commit. While a batch is out, the group can't rebalance, so the
-// partitions a batch came from stay this member's until it is committed or released. A rebalance
-// that waits too long gets the member kicked out of the group, so when one is waiting,
-// RebalanceWanted says so, and the batch should be committed or released quickly.
+// Nothing is committed until Commit. While a message is out, the group can't rebalance, so the
+// partition it came from stays this member's until it is committed or released. A rebalance that
+// waits too long gets the member kicked out of the group, so when one is waiting, RebalanceWanted
+// says so, and the message should be committed or released quickly.
 type GroupMember struct {
 	client    *kgo.Client
 	ready     chan struct{} // closed once client is set, for the callbacks that use it
@@ -31,7 +30,7 @@ type GroupMember struct {
 	startFrom StartFrom
 
 	mu       sync.Mutex
-	wanted   chan struct{}  // closed when a rebalance is waiting for the batch that is out
+	wanted   chan struct{}  // closed when a rebalance is waiting for the message that is out
 	assigned map[int32]bool // the partitions the group has given this member
 }
 
@@ -68,9 +67,9 @@ func NewGroupMember(cfg Config, topic, group string, startFrom StartFrom) (*Grou
 
 // chooseStarts runs when the member is given partitions, after the group's committed offsets are
 // fetched and before consuming starts. Where StartFrom decides a partition's start, it commits
-// that start before anything is read. Otherwise nothing would record it: a batch released before
+// that start before anything is read. Otherwise nothing would record it: a message released before
 // the group's first commit, or a member that stopped before it, would leave the next member to
-// choose again, and starting from newest that skips the batch.
+// choose again, and starting from newest that skips the message.
 func (m *GroupMember) chooseStarts(ctx context.Context, fetched map[string]map[int32]kgo.Offset) (map[string]map[int32]kgo.Offset, error) {
 	<-m.ready
 	parts := fetched[m.topic]
@@ -120,8 +119,8 @@ func (m *GroupMember) Identity(ctx context.Context) (TopicIdentity, error) {
 	return identify(ctx, m.client, m.topic)
 }
 
-// RebalanceWanted returns a channel that is closed when a rebalance is waiting for the batch that
-// is out. Commit or Release the batch to let it go ahead.
+// RebalanceWanted returns a channel that is closed when a rebalance is waiting for the message that
+// is out. Commit or Release the message to let it go ahead.
 func (m *GroupMember) RebalanceWanted() <-chan struct{} {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -138,7 +137,7 @@ func (m *GroupMember) rebalanceWaiting() {
 	}
 }
 
-// resetRebalanceWanted starts a new batch with no rebalance waiting.
+// resetRebalanceWanted starts reading a new message with no rebalance waiting.
 func (m *GroupMember) resetRebalanceWanted() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -149,17 +148,20 @@ func (m *GroupMember) resetRebalanceWanted() {
 	}
 }
 
-// Batch is a batch of records read by a GroupMember. Commit it once it is processed.
-type Batch struct {
-	Records []kafkaapi.Record
-	raw     []*kgo.Record
+// Message is one message read by a GroupMember, or none, when a rebalance is waiting. Commit it
+// once it is delivered.
+type Message struct {
+	Record kafkaapi.Record
+	raw    *kgo.Record // nil if there is no message
 }
 
-// Next returns up to batchSize records. With a time limit, it returns once it has batchSize or
-// the time limit passes, which can be with no records. With no time limit, it waits for records
-// and returns as soon as Kafka returns some. Either way, it returns what it has at once if a
-// rebalance is waiting.
-func (m *GroupMember) Next(ctx context.Context, batchSize int, timeLimit time.Duration) (Batch, error) {
+// Empty reports whether m holds no message: Next returned because a rebalance is waiting.
+func (m Message) Empty() bool { return m.raw == nil }
+
+// Next waits for the next message and returns it. It returns an empty Message at once if a
+// rebalance is waiting, so the caller can commit it (letting the rebalance go ahead) and call Next
+// again.
+func (m *GroupMember) Next(ctx context.Context) (Message, error) {
 	m.resetRebalanceWanted()
 	pollCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -170,68 +172,77 @@ func (m *GroupMember) Next(ctx context.Context, batchSize int, timeLimit time.Du
 		case <-pollCtx.Done():
 		}
 	}()
-	b := newBatch(batchSize)
-	var raw []*kgo.Record
-	done := func() bool { return b.full() || (timeLimit == 0 && len(raw) > 0) }
-	poll := func(pollCtx context.Context) error {
-		fetches := m.client.PollRecords(pollCtx, batchSize-len(raw))
+	for {
+		fetches := m.client.PollRecords(pollCtx, 1)
 		if fetches.IsClientClosed() {
-			return errors.New("the Kafka client is closed")
+			m.client.AllowRebalance()
+			return Message{}, errors.New("the Kafka client is closed")
+		}
+		if err := ctx.Err(); err != nil {
+			m.client.AllowRebalance()
+			return Message{}, err
 		}
 		if err := fetchErrors(fetches); err != nil {
-			return err
+			m.client.AllowRebalance()
+			return Message{}, err
 		}
-		fetches.EachRecord(func(rec *kgo.Record) {
-			b.add(toRecord(rec))
-			raw = append(raw, rec)
-		})
-		return nil
+		if recs := fetches.Records(); len(recs) > 0 {
+			return Message{Record: toRecord(recs[0]), raw: recs[0]}, nil
+		}
+		if pollCtx.Err() != nil {
+			return Message{}, nil // a rebalance is waiting
+		}
 	}
-	err := pollUntil(pollCtx, timeLimit, done, poll)
-	if err != nil && ctx.Err() == nil && pollCtx.Err() != nil {
-		err = nil // a rebalance is waiting: return what there is
-	}
-	if err != nil {
-		m.client.AllowRebalance()
-		return Batch{}, err
-	}
-	return Batch{Records: b.records, raw: raw}, nil
 }
 
-// Commit commits the batch's records, so the group resumes after them, and lets the group
-// rebalance again.
-func (m *GroupMember) Commit(ctx context.Context, b Batch) error {
+// Commit commits the message, so the group resumes after it, and lets the group rebalance again.
+func (m *GroupMember) Commit(ctx context.Context, msg Message) error {
 	defer m.client.AllowRebalance()
-	if len(b.raw) == 0 {
+	if msg.raw == nil {
 		return nil
 	}
-	if err := m.client.CommitRecords(ctx, b.raw...); err != nil {
+	if err := m.client.CommitRecords(ctx, msg.raw); err != nil {
 		return fmt.Errorf("commit offsets: %w", err)
 	}
 	return nil
 }
 
-// Release gives up a batch without committing it and lets the group rebalance. Its partitions are
-// rewound to the batch's first records, so whichever member has them next, this one or another,
-// reads the batch again.
-func (m *GroupMember) Release(b Batch) {
-	rewind := map[int32]kgo.EpochOffset{}
-	for _, rec := range b.raw {
-		if _, ok := rewind[rec.Partition]; !ok {
-			rewind[rec.Partition] = kgo.EpochOffset{Epoch: rec.LeaderEpoch, Offset: rec.Offset}
-		}
-	}
-	if len(rewind) > 0 {
-		// Rewinding is safe here: the rebalance is still blocked, so the partitions are still ours.
-		m.client.SetOffsets(map[string]map[int32]kgo.EpochOffset{m.topic: rewind})
+// Release gives up a message without committing it and lets the group rebalance. Its partition is
+// rewound to it, so whichever member has the partition next, this one or another, reads it again.
+func (m *GroupMember) Release(msg Message) {
+	if msg.raw != nil {
+		// Rewinding is safe here: the rebalance is still blocked, so the partition is still ours.
+		m.client.SetOffsets(map[string]map[int32]kgo.EpochOffset{m.topic: {
+			msg.raw.Partition: {Epoch: msg.raw.LeaderEpoch, Offset: msg.raw.Offset},
+		}})
 	}
 	m.client.AllowRebalance()
 }
 
-// Close leaves the group, so its partitions go to the other members at once. A batch that wasn't
+// fetchErrors returns the errors in fetches that should end a read. A context error only means a
+// poll was cut short. franz-go reports data loss (records removed before they were read, after
+// which it resumes from the oldest left) and a lost group session (after which it rejoins) to
+// inform, and recovers from both itself, so they are logged rather than returned.
+func fetchErrors(fetches kgo.Fetches) error {
+	var errs error
+	fetches.EachError(func(topic string, part int32, err error) {
+		var dataLoss *kgo.ErrDataLoss
+		var lostSession *kgo.ErrGroupSession
+		switch {
+		case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		case errors.As(err, &dataLoss), errors.As(err, &lostSession):
+			slog.Warn("Kafka reported a problem and recovered", "topic", topic, "partition", part, "error", err)
+		default:
+			errs = errors.Join(errs, fmt.Errorf("fetch %s[%d]: %w", topic, part, err))
+		}
+	})
+	return errs
+}
+
+// Close leaves the group, so its partitions go to the other members at once. A message that wasn't
 // committed is read again by whichever member gets its partitions.
 func (m *GroupMember) Close() {
-	// Leaving is a rebalance, which waits for AllowRebalance while a batch is out.
+	// Leaving is a rebalance, which waits for AllowRebalance while a message is out.
 	m.client.AllowRebalance()
 	m.client.Close()
 }

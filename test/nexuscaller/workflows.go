@@ -1,6 +1,6 @@
 // Package nexuscaller is for testing only. Its workflow, WriterWorkflow, runs in its own namespace
 // and calls the Outbound Connector's KafkaService through a Nexus endpoint, the way a real caller
-// would, to write messages.
+// would, to write a message.
 //
 // Each write names its topic, which must be one the Outbound Connector behind the endpoint allows.
 // The walkthrough in docs/testing.md runs one Outbound Connector allowing two topics, customers and
@@ -29,18 +29,15 @@ type WriterInput struct {
 	Endpoint string
 	// Topic is the topic to write to: one the endpoint's Outbound Connector allows.
 	Topic string
-	// Messages are the messages to write, in order.
-	Messages []string
+	// Message is the message to write.
+	Message string
 }
 
-// WriterWorkflow writes messages to in.Topic through in.Endpoint and returns how many were
-// written. It runs once and finishes: one write operation for all the messages, in order.
-func WriterWorkflow(ctx workflow.Context, in WriterInput) (int64, error) {
+// WriterWorkflow writes in.Message to in.Topic through in.Endpoint and returns where Kafka wrote
+// it. It runs once and finishes: one write operation for the message.
+func WriterWorkflow(ctx workflow.Context, in WriterInput) (kafkaapi.WriteOutput, error) {
 	kafkaService := workflow.NewNexusClient(in.Endpoint, kafkaapi.KafkaService.ServiceName)
-	write := kafkaapi.WriteInput{Topic: in.Topic}
-	for _, m := range in.Messages {
-		write.Messages = append(write.Messages, kafkaapi.Message{Value: []byte(m)})
-	}
+	write := kafkaapi.WriteInput{Topic: in.Topic, Value: []byte(in.Message)}
 	var out kafkaapi.WriteOutput
 	err := kafkaService.ExecuteOperation(ctx, kafkaapi.KafkaService.Write, write, workflow.NexusOperationOptions{
 		// A failed write is retried by this workflow's Temporal server until this timeout, and
@@ -48,8 +45,5 @@ func WriterWorkflow(ctx workflow.Context, in WriterInput) (int64, error) {
 		// timeout error; the last attempt's failure, on the pending Nexus operation, has the reason.
 		ScheduleToCloseTimeout: 15 * time.Minute,
 	}).Get(ctx, &out)
-	if err != nil {
-		return 0, err
-	}
-	return out.Written, nil
+	return out, err
 }

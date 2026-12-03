@@ -15,19 +15,21 @@ Connector. For a guided walkthrough with a local dev server and Docker Kafka, se
 
 The Inbound Connector streams every message from one or more Kafka topics into Temporal as it
 arrives. Each topic is a **route**: for each, it joins a consumer group and starts one standalone
-Nexus operation per partition batch through the route's Nexus endpoint.
+Nexus operation per message, one message at a time, through the route's Nexus endpoint.
 
 ### 1. Implement the receiver
 
 Implement `KafkaMessageReceiver.receive` — a Nexus service you write, in any Temporal SDK. Its
-input is `ReceiveInput{records: [Record...]}`: messages from one partition in offset order
-(schema in `kafka.nexusrpc.yaml`; Go types in `generated/kafkaapi`; bytes are base64 in JSON).
+input is one `Record`: `topic`, `partition`, `offset`, `timestamp`, `key`, `value`, `tombstone`
+and `headers` (schema in `kafka.nexusrpc.yaml`; Go types in `generated/kafkaapi`; bytes are base64
+in JSON).
 Its output is empty. Back it with a workflow so the work is durable.
 `test/inboundreceiver/main.go` is a working Go example to copy. One receiver can serve several
 routes (each record names its `topic`), or each route can have its own.
 
-Make the receiver idempotent. Delivery is at least once, and batches can overlap when
-redelivered. Drop messages already handled using `topic` + `partition` + `offset`.
+Make the receiver idempotent. Delivery is at least once: a message read again gets the same
+operation ID, so it never starts a second operation, but drop messages already handled using
+`topic` + `partition` + `offset` all the same.
 
 ### 2. Create the dead-letter topics
 
@@ -84,8 +86,9 @@ starts any route. If one route stops on an error, the others stop too, every con
 left, and the process exits with an error, for your process manager to restart. Changing the routes
 takes a restart.
 
-Scale out by running more Inbound Connectors with the same routes, up to one per partition of the
-busiest topic. Every process runs every route; Inbound Connectors with the same routes share each
+Each route reads one message at a time and starts roughly one operation per round trip to
+Temporal. Scale out by running more Inbound Connectors with the same routes, up to one per
+partition of the busiest topic. Every process runs every route; Inbound Connectors with the same routes share each
 route's consumer group (its `group`). To give a busy topic processes of its own, run it
 in a separate deployment with its own routes.
 
@@ -282,12 +285,8 @@ be on.
     "startFrom": "oldest",
     "deadLetterTopic": "dead-letters",
     "deleteDeadLetters": false,
-    "batchSize": 100,
-    "batchTimeLimit": "0s",
     "operationTimeout": "24h",
-    "maxInputBytes": 2031616,
-    "maxMessagesPerMinute": 0,
-    "ordering": "none"
+    "maxMessagesPerMinute": 0
   },
   "routes": [
     { "topic": "orders", "endpoint": "orders-receiver", "group": "orders-reader" },
@@ -300,12 +299,8 @@ be on.
       "startFrom": "newest",
       "deadLetterTopic": "",
       "deleteDeadLetters": true,
-      "batchSize": 1,
-      "batchTimeLimit": "1s",
       "operationTimeout": "1h",
-      "maxInputBytes": 1048576,
-      "maxMessagesPerMinute": 600,
-      "ordering": "partition"
+      "maxMessagesPerMinute": 600
     }
   ]
 }
@@ -317,19 +312,15 @@ The fields (generated from `setup/routes.go` with `make docs`):
 | Field | In `defaults` | Default | Meaning |
 |---|---|---|---|
 | `topic` | no: on each route | required | The topic to stream. Each topic is in one route only. |
-| `endpoint` | no: on each route | required | The Nexus endpoint the route delivers batches to. It routes to the receiver you implement, `KafkaMessageReceiver.receive`. |
+| `endpoint` | no: on each route | required | The Nexus endpoint the route delivers messages to, one operation per message. It routes to the receiver you implement, `KafkaMessageReceiver.receive`. |
 | `group` | no: on each route | required | The consumer group the route joins, used as is. Inbound Connectors with the same group share the topic's partitions. Don't share it with any other consumer, or with an Inbound Connector in another environment; no two routes may use the same group. |
 | `service` | yes | required | The Nexus service the receiver serves, such as `KafkaMessageReceiver`, the contract's name. Set it on the route or in `defaults`. |
-| `operation` | yes | required | The operation started for each batch, such as `receive`, the contract's name. Set it on the route or in `defaults`. |
+| `operation` | yes | required | The operation started for each message, such as `receive`, the contract's name. Set it on the route or in `defaults`. |
 | `startFrom` | yes | `oldest` | Where a consumer group with no committed offset starts reading a partition: `oldest`, every message still in the topic, or `newest`, only messages written from then on. See [How it works](how-it-works.md#where-reading-starts). |
 | `deadLetterTopic` | yes | none | An existing topic, not one any route streams, for messages too large to deliver. Set this or `deleteDeadLetters`, not both. On a route, either one replaces the other from `defaults`. |
 | `deleteDeadLetters` | yes | `false` | `true` to log and skip messages too large to deliver, instead of writing them to `deadLetterTopic`. |
-| `batchSize` | yes | `100` | The most messages in one batch, and so in one Nexus operation per partition. `1` for one operation per message, which also rules out a message being delivered twice. |
-| `batchTimeLimit` | yes | `"0s"` (deliver as soon as there are messages) | How long a batch waits to fill, such as `"500ms"` or `"1s"`. Waiting makes fewer, fuller batches on a quiet topic, which costs fewer operations. |
 | `operationTimeout` | yes | `"24h"` | How long each operation may take, such as `"30m"` or `"24h"`. More than 0. |
-| `maxInputBytes` | yes | `2031616` (2 MiB less 64 KiB) | The largest encoded batch sent to one operation. Larger batches are split; a single larger message goes to the dead-letter topic. |
-| `maxMessagesPerMinute` | yes | `0` (no limit) | The most messages this route sends to Temporal a minute, such as `600`, spread evenly: it waits before each operation until the batch fits, and the waiting messages stay in Kafka. At least `batchSize`; `0` for no limit. The limit is per route and per process: three Inbound Connectors with `600` send up to 1,800 a minute between them. Messages sent to the dead-letter topic don't count. |
-| `ordering` | yes | `none` | `none` to start each batch's operation without waiting for the one before, as fast as possible, but a later batch can be processed before an earlier one. `partition` to process each partition's messages in order: wait for each operation to complete before starting the next for that partition, and commit only then. A failed operation isn't started again or dead-lettered: it is logged, handled in Temporal, and the partition carries on. See [Ordering](how-it-works.md#ordering). |
+| `maxMessagesPerMinute` | yes | `0` (no limit) | The most messages this route sends to Temporal a minute, such as `600`, spread evenly: it waits before each operation until its turn, and the waiting messages stay in Kafka. `0` for no limit. The limit is per route and per process: three Inbound Connectors with `600` send up to 1,800 a minute between them. Messages sent to the dead-letter topic don't count. |
 <!-- routes:end -->
 
 ## Environment variables

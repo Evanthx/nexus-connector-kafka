@@ -16,28 +16,25 @@ What the tests cover:
 - `setup/`: parsing the Inbound Connector's routes (syntax errors with line and column, unknown
   keys, wrong types), merging defaults, the required group, service and operation, every route rule, and
   `KAFKA_TOPICS`.
-- `kafka/`: reading as a group member (batch size and time limits, commits, releasing a batch, a
-  released first batch surviving a handoff, noticing a waiting rebalance, where it starts), fetch
+- `kafka/`: reading as a group member (one message at a time in offset order, commits, releasing a
+  message, a released first message surviving a handoff, noticing a waiting rebalance, where it starts), fetch
   errors Kafka's client recovers from, tombstones, waiting for several topics at startup, and
   refusing a topic Kafka marks internal.
-- `inbound/`: delivery order, splitting batches to fit an input, commits, redelivery with the
-  same operation IDs, the duplicate when a redelivered batch ends elsewhere, releasing a stuck
-  batch for a rebalance, operation IDs' source key and its check on every batch, splitting a
-  refused operation, which refusals count as undeliverable, retries, the dead-letter topic, the
+- `inbound/`: delivery order, commits, redelivery with the same operation ID, releasing a stuck
+  message for a rebalance, operation IDs' source key and its check on every message, which refusals
+  count as undeliverable, retries, the dead-letter topic, the
   per-route rate limit, a route that can't deliver not holding up another, and one failing route
   stopping every route with each member leaving its group. Its end-to-end tests start a dev server
   and deliver to a receiver in another namespace, and two routes to two endpoints.
-- `kafka/`: `writer_test.go` has a fake Kafka (`testenv.Refusing`, one partition per broker) refuse
-  one partition, and checks the writer lists exactly that partition's records.
-- `outbound/write_test.go`: the tries within one attempt against a fake that refuses a partition
-  a set number of times: only failed records are sent again, the third try waits until halfway,
-  a failure left after three tries is `Rejected`, and the topic holds each message exactly once.
+- `kafka/`: `writer_test.go` has a fake Kafka (`testenv.Refusing`) refuse a write, and checks which
+  errors are `Rejected` and which are left to retry.
+- `outbound/write_test.go`: the tries within one attempt against a fake that refuses a set number
+  of times: the second try is at once, the third waits until halfway, a failure left after three
+  tries is `Rejected`, and the topic holds the message exactly once.
 - `outbound/`: its configuration and startup report, and the `dedupe-id` header built from the
   Nexus request ID, `KAFKA_TOPICS`, and refusing a topic not on the list. Its end-to-end tests
   write across namespaces through the endpoint, write two topics through one Outbound Connector,
-  refuse a topic not allowed as `Rejected` with nothing written, fail a write Kafka rejects at once as `Rejected`, report each message of a partly rejected
-  batch by index (with every other message in the topic), end a partly written batch as
-  `PartlyWritten` without writing anything twice, retry a
+  refuse a topic not allowed as `Rejected` with nothing written, fail a write Kafka rejects at once as `Rejected`, retry a
   failing write until the caller's Nexus operation times out, and write with encryption.
 
 ## Demo
@@ -112,10 +109,10 @@ go run ./inbound
 `.env` sets `INBOUND_CONFIG_FILE=test/kafka/routes.json`. The namespace has no default, so it is
 exported here. The startup report shows each route with
 its settings resolved, then the Inbound Connector delivers the 10 seeded customers and 3 seeded
-orders as one batch per partition. Terminal 2 logs each message:
+orders, one operation per message. Terminal 2 logs each message:
 
 ```
-INFO  Received message ... WorkflowID kafka-batch-customers-0-0-2 ... topic customers partition 0 offset 0 value seed message 1 of 10
+INFO  Received message ... WorkflowID kafka-message-customers-0-0 ... topic customers partition 0 offset 0 value seed message 1 of 10
 ```
 
 ### 5. Write a message and watch it arrive (terminal 6)
@@ -130,7 +127,7 @@ test/kafka/scripts/produce.sh "an order from the console producer" orders
 Terminal 2 logs both within a second or two. **Leave the Inbound Connector running** before you
 go on.
 
-In the Web UI, the `connectors` namespace shows one standalone Nexus operation per batch under
+In the Web UI, the `connectors` namespace shows one standalone Nexus operation per message under
 Nexus, and `kafka-test` shows the `ReceiveWorkflow` each one started.
 
 ## Method 2: write through the Outbound Connector
@@ -165,12 +162,13 @@ logs that it is waiting and then nothing more: this is expected. Step 8 starts a
 ### 8. Write to each topic (terminal 6)
 
 ```bash
-go run ./test/nexuscaller/starter write "customer Ada" "customer Grace"
+go run ./test/nexuscaller/starter write "customer Ada"
 go run ./test/nexuscaller/starter write -topic orders "first order"
 ```
 
-Each command starts a `WriterWorkflow` and waits for it. The receiver in terminal 2 logs all three
-messages, delivered by the Inbound Connector. To see a write refused, name a topic the Outbound
+Each command writes one message: it starts a `WriterWorkflow`, waits for it, and logs `Wrote the
+message to <topic> partition N offset M through kafka-outbound-endpoint`. The receiver in terminal 2
+logs both messages, delivered by the Inbound Connector. To see a write refused, name a topic the Outbound
 Connector doesn't allow:
 
 ```bash

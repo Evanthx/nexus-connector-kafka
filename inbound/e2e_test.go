@@ -2,10 +2,8 @@ package main
 
 import (
 	"context"
-	"log/slog"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,10 +18,7 @@ import (
 	enumspb "go.temporal.io/api/enums/v1"
 	"go.temporal.io/api/workflowservice/v1"
 	"go.temporal.io/sdk/client"
-	"go.temporal.io/sdk/temporal"
-	"go.temporal.io/sdk/temporalnexus"
 	"go.temporal.io/sdk/worker"
-	"go.temporal.io/sdk/workflow"
 )
 
 const (
@@ -32,7 +27,7 @@ const (
 )
 
 // receiver is a KafkaMessageReceiver in the test namespace. It records each message, and fails
-// the operation for a batch whose first message failFirst picks, once.
+// the operation for a message failFirst picks, once.
 type receiver struct {
 	mu        sync.Mutex
 	got       []string
@@ -53,14 +48,12 @@ func (r *receiver) waitFor(t *testing.T, n int) {
 }
 
 func (r *receiver) service() *nexus.Service {
-	op := nexus.NewSyncOperation(kafkaapi.KafkaMessageReceiver.Receive.Name(), func(_ context.Context, input kafkaapi.ReceiveInput, _ nexus.StartOperationOptions) (kafkaapi.ReceiveOutput, error) {
+	op := nexus.NewSyncOperation(kafkaapi.KafkaMessageReceiver.Receive.Name(), func(_ context.Context, rec kafkaapi.Record, _ nexus.StartOperationOptions) (kafkaapi.ReceiveOutput, error) {
 		time.Sleep(r.delay) //nolint:forbidigo // a slow receiver
 		r.mu.Lock()
 		defer r.mu.Unlock()
-		for _, rec := range input.Records {
-			r.got = append(r.got, string(rec.Value))
-		}
-		v := string(input.Records[0].Value)
+		r.got = append(r.got, string(rec.Value))
+		v := string(rec.Value)
 		if r.failFirst != nil && r.failFirst(v) && !r.failed[v] {
 			r.failed[v] = true
 			return kafkaapi.ReceiveOutput{}, nexus.NewOperationFailedErrorf("failing %s once", v)
@@ -74,8 +67,7 @@ func (r *receiver) service() *nexus.Service {
 
 type e2e struct {
 	kafkaCfg        kafka.Config
-	starter         *nexussend.Nexus // starts operations without waiting (ordering none)
-	waiter          *nexussend.Nexus // waits for each to complete (ordering partition)
+	starter         *nexussend.Nexus
 	receiver        *receiver
 	connector, test client.Client
 }
@@ -94,42 +86,45 @@ func startE2E(t *testing.T, rcv *receiver) e2e {
 	t.Cleanup(w.Stop)
 
 	starter, err := nexussend.NewNexus(connector, receiverEndpoint, kafkaapi.KafkaMessageReceiver.ServiceName,
-		kafkaapi.KafkaMessageReceiver.Receive.Name(), time.Hour, false)
+		kafkaapi.KafkaMessageReceiver.Receive.Name(), time.Hour)
 	require.NoError(t, err)
-	waiter, err := nexussend.NewNexus(connector, receiverEndpoint, kafkaapi.KafkaMessageReceiver.ServiceName,
-		kafkaapi.KafkaMessageReceiver.Receive.Name(), time.Hour, true)
-	require.NoError(t, err)
-	return e2e{kafkaCfg: kafkaCfg, starter: starter, waiter: waiter, receiver: rcv, connector: connector, test: test}
+	return e2e{kafkaCfg: kafkaCfg, starter: starter, receiver: rcv, connector: connector, test: test}
 }
 
 // The Inbound Connector delivers the messages to a service in another namespace, through the
-// endpoint.
+// endpoint, one operation per message, each with the ID kafka-<source>-<partition>-<offset>.
 func TestEndToEnd_InboundDeliversIntoAnotherNamespace(t *testing.T) {
 	env := startE2E(t, &receiver{})
 	produce(t, env.kafkaCfg, 0, "m0", "m1")
 	produce(t, env.kafkaCfg, 2, "m2")
-	startInbound(t, env.kafkaCfg, "g", env.starter, bigEnough)
+	startInbound(t, env.kafkaCfg, "g", env.starter)
 	env.receiver.waitFor(t, 3)
 	require.ElementsMatch(t, []string{"m0", "m1", "m2"}, env.receiver.values())
+
+	for _, at := range [][2]int64{{0, 0}, {0, 1}, {2, 0}} {
+		_, err := env.connector.WorkflowService().DescribeNexusOperationExecution(context.Background(),
+			&workflowservice.DescribeNexusOperationExecutionRequest{Namespace: testenv.ConnectorNamespace, OperationId: opID(t, env.kafkaCfg, at[0], at[1])})
+		require.NoError(t, err, "partition %d offset %d", at[0], at[1])
+	}
 }
 
-// A batch delivered again matches the completed operation and starts nothing new.
+// A message delivered again matches the completed operation and starts nothing new.
 func TestEndToEnd_RedeliveryStartsNothing(t *testing.T) {
 	env := startE2E(t, &receiver{})
-	input := kafkaapi.ReceiveInput{Records: []kafkaapi.Record{{Topic: "events", Partition: 0, Offset: 7, Timestamp: "2026-10-22T00:00:00Z", Value: []byte("once")}}}
-	id := operationID("g", input.Records)
-	require.NoError(t, env.starter.Send(context.Background(), nexussend.Operation{ID: id, Input: input, Messages: len(input.Records)}))
+	input := kafkaapi.Record{Topic: "events", Partition: 0, Offset: 7, Timestamp: "2026-10-22T00:00:00Z", Value: []byte("once")}
+	id := operationID("g", input)
+	require.NoError(t, env.starter.Send(context.Background(), nexussend.Operation{ID: id, Input: input}))
 	env.receiver.waitFor(t, 1)
-	require.NoError(t, env.starter.Send(context.Background(), nexussend.Operation{ID: id, Input: input, Messages: len(input.Records)}))
+	require.NoError(t, env.starter.Send(context.Background(), nexussend.Operation{ID: id, Input: input}))
 	require.Never(t, func() bool { return len(env.receiver.values()) > 1 }, time.Second, 50*time.Millisecond)
 }
 
-// A batch whose operation failed is never run again when it is redelivered: it was delivered.
-// Without waiting, the redelivery counts as sent; waiting (ordered mode), it reports the failure.
+// A message whose operation failed is never run again when it is redelivered: it was delivered,
+// and the redelivery counts as sent.
 func TestEndToEnd_FailedOperationIsNotRunAgain(t *testing.T) {
 	env := startE2E(t, &receiver{failFirst: func(v string) bool { return v == "fail-me" }})
-	input := kafkaapi.ReceiveInput{Records: []kafkaapi.Record{{Topic: "events", Partition: 0, Offset: 8, Timestamp: "2026-10-22T00:00:00Z", Value: []byte("fail-me")}}}
-	op := nexussend.Operation{ID: operationID("g", input.Records), Input: input, Messages: len(input.Records)}
+	input := kafkaapi.Record{Topic: "events", Partition: 0, Offset: 8, Timestamp: "2026-10-22T00:00:00Z", Value: []byte("fail-me")}
+	op := nexussend.Operation{ID: operationID("g", input), Input: input}
 	require.NoError(t, env.starter.Send(context.Background(), op))
 	env.receiver.waitFor(t, 1)
 	handle := env.connector.GetNexusOperationHandle(client.GetNexusOperationHandleOptions{OperationID: op.ID})
@@ -138,8 +133,7 @@ func TestEndToEnd_FailedOperationIsNotRunAgain(t *testing.T) {
 		return err == nil && desc.Status == enumspb.NEXUS_OPERATION_EXECUTION_STATUS_FAILED
 	}, 30*time.Second, 100*time.Millisecond, "the operation fails")
 
-	require.NoError(t, env.starter.Send(context.Background(), op), "a redelivered batch counts as sent")
-	require.ErrorIs(t, env.waiter.Send(context.Background(), op), nexussend.ErrFailed, "waiting, it reports the failure")
+	require.NoError(t, env.starter.Send(context.Background(), op), "a redelivered message counts as sent")
 	require.Never(t, func() bool { return len(env.receiver.values()) > 1 }, 2*time.Second, 50*time.Millisecond,
 		"the failed operation ran again")
 }
@@ -148,81 +142,9 @@ func TestEndToEnd_FailedOperationIsNotRunAgain(t *testing.T) {
 // so it goes to the dead-letter topic rather than being retried.
 func TestEndToEnd_ServerRefusalIsUndeliverable(t *testing.T) {
 	env := startE2E(t, &receiver{})
-	input := kafkaapi.ReceiveInput{Records: []kafkaapi.Record{{Topic: "events", Timestamp: "2026-10-22T00:00:00Z", Value: []byte(strings.Repeat("x", 1700*1024))}}}
-	err := env.starter.Send(context.Background(), nexussend.Operation{ID: operationID("g", input.Records), Input: input, Messages: len(input.Records)})
+	input := kafkaapi.Record{Topic: "events", Timestamp: "2026-10-22T00:00:00Z", Value: []byte(strings.Repeat("x", 1700*1024))}
+	err := env.starter.Send(context.Background(), nexussend.Operation{ID: operationID("g", input), Input: input})
 	require.ErrorIs(t, err, nexussend.ErrTooLarge, "%v", err)
-}
-
-// In ordered mode, sending returns only once the receiver's operation has completed, so the next
-// batch for the partition can't start before it.
-func TestEndToEnd_OrderedWaitsForTheOperationToComplete(t *testing.T) {
-	env := startE2E(t, &receiver{delay: time.Second})
-	for i, v := range []string{"first", "second"} {
-		input := kafkaapi.ReceiveInput{Records: []kafkaapi.Record{{Topic: "events", Offset: int64(i), Timestamp: "2026-10-22T00:00:00Z", Value: []byte(v)}}}
-		require.NoError(t, env.waiter.Send(context.Background(), nexussend.Operation{ID: operationID("ordered", input.Records), Input: input, Messages: 1}))
-		require.Contains(t, env.receiver.values(), v, "Send returned before the operation completed")
-	}
-	require.Equal(t, []string{"first", "second"}, env.receiver.values())
-}
-
-// attempts counts each run of the receiving workflow by its first message.
-var attempts sync.Map
-
-// flakyReceiverWorkflow fails its first run with a retryable error, unless its message is
-// "bad", which always fails with a non-retryable one. A second run of "flaky" would succeed.
-func flakyReceiverWorkflow(_ workflow.Context, input kafkaapi.ReceiveInput) (kafkaapi.ReceiveOutput, error) {
-	v := string(input.Records[0].Value)
-	n, _ := attempts.LoadOrStore(v, new(atomic.Int32))
-	if v == "bad" {
-		n.(*atomic.Int32).Add(1)
-		return kafkaapi.ReceiveOutput{}, temporal.NewNonRetryableApplicationError("bad message", "Bad", nil)
-	}
-	if n.(*atomic.Int32).Add(1) == 1 {
-		return kafkaapi.ReceiveOutput{}, temporal.NewApplicationError("try again later", "Transient")
-	}
-	return kafkaapi.ReceiveOutput{}, nil
-}
-
-// startWorkflowReceiver serves the receiver with flakyReceiverWorkflow behind its own endpoint,
-// and returns an ordered sender that retries as the Inbound Connector does.
-func startWorkflowReceiver(t *testing.T, env e2e) nexussend.Sender {
-	t.Helper()
-	const endpoint, taskQueue = "kafka-workflow-receiver-endpoint", "kafka-workflow-receiver"
-	testenv.Endpoint(t, env.connector, endpoint, testenv.TestNamespace, taskQueue)
-	op := temporalnexus.NewWorkflowRunOperation(kafkaapi.KafkaMessageReceiver.Receive.Name(), flakyReceiverWorkflow,
-		func(_ context.Context, _ kafkaapi.ReceiveInput, o nexus.StartOperationOptions) (client.StartWorkflowOptions, error) {
-			return client.StartWorkflowOptions{ID: o.RequestID}, nil
-		})
-	svc := nexus.NewService(kafkaapi.KafkaMessageReceiver.ServiceName)
-	svc.MustRegister(op)
-	w := worker.New(env.test, taskQueue, worker.Options{})
-	w.RegisterNexusService(svc)
-	w.RegisterWorkflow(flakyReceiverWorkflow)
-	require.NoError(t, w.Start())
-	t.Cleanup(w.Stop)
-	waiter, err := nexussend.NewNexus(env.connector, endpoint, kafkaapi.KafkaMessageReceiver.ServiceName,
-		kafkaapi.KafkaMessageReceiver.Receive.Name(), time.Hour, true)
-	require.NoError(t, err)
-	return nexussend.NewRetrying(waiter, func(int) time.Duration { return 100 * time.Millisecond }, slog.Default())
-}
-
-// In ordered mode, a receiver workflow that fails is never run again, whether its error is
-// retryable or not: the batch was delivered, and the failure is handled in Temporal.
-func TestEndToEnd_OrderedFailureIsNotRunAgain(t *testing.T) {
-	env := startE2E(t, &receiver{})
-	sender := startWorkflowReceiver(t, env)
-	send := func(v string) error {
-		input := kafkaapi.ReceiveInput{Records: []kafkaapi.Record{{Topic: "events", Timestamp: "2026-10-22T00:00:00Z", Value: []byte(v)}}}
-		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-		defer cancel()
-		return sender.Send(ctx, nexussend.Operation{ID: "ordered-" + v, Input: input, Messages: 1})
-	}
-
-	for _, v := range []string{"flaky", "bad"} {
-		require.ErrorIs(t, send(v), nexussend.ErrFailed, v)
-		n, _ := attempts.Load(v)
-		require.Equal(t, int32(1), n.(*atomic.Int32).Load(), "%s ran again", v)
-	}
 }
 
 // With encryption, what the Inbound Connector sends is stored in Temporal only encrypted, and a
@@ -248,12 +170,13 @@ func TestEndToEnd_EncryptedDelivery(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(encrypted.Close)
 	sender, err := nexussend.NewNexus(encrypted, endpoint, kafkaapi.KafkaMessageReceiver.ServiceName,
-		kafkaapi.KafkaMessageReceiver.Receive.Name(), time.Hour, true)
+		kafkaapi.KafkaMessageReceiver.Receive.Name(), time.Hour)
 	require.NoError(t, err)
 
-	input := kafkaapi.ReceiveInput{Records: []kafkaapi.Record{{Topic: "events", Timestamp: "2026-10-22T00:00:00Z", Value: []byte("secret-2")}}}
-	id := operationID("encrypted", input.Records)
-	require.NoError(t, sender.Send(context.Background(), nexussend.Operation{ID: id, Input: input, Messages: 1, Summary: "Kafka events/0/0-0"}))
+	input := kafkaapi.Record{Topic: "events", Timestamp: "2026-10-22T00:00:00Z", Value: []byte("secret-2")}
+	id := operationID("encrypted", input)
+	require.NoError(t, sender.Send(context.Background(), nexussend.Operation{ID: id, Input: input, Summary: "Kafka events/0/0"}))
+	rcv.waitFor(t, 1)
 	require.Equal(t, []string{"secret-2"}, rcv.values())
 
 	resp, err := connector.WorkflowService().DescribeNexusOperationExecution(context.Background(),
@@ -269,7 +192,7 @@ func TestEndToEnd_TwoRoutesTwoEndpoints(t *testing.T) {
 	const second = "kafka-receiver-endpoint-orders"
 	testenv.Endpoint(t, env.connector, second, testenv.TestNamespace, receiverTaskQueue)
 	ordersStarter, err := nexussend.NewNexus(env.connector, second, kafkaapi.KafkaMessageReceiver.ServiceName,
-		kafkaapi.KafkaMessageReceiver.Receive.Name(), time.Hour, false)
+		kafkaapi.KafkaMessageReceiver.Receive.Name(), time.Hour)
 	require.NoError(t, err)
 	produce(t, env.kafkaCfg, 0, "customer0")
 	produceTo(t, env.kafkaCfg, testenv.OrdersTopic, 2, "order0")

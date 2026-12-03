@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,63 +19,67 @@ import (
 	"go.temporal.io/sdk/temporal"
 )
 
-// Each message's dedupe-id comes from the Nexus request ID and its place in the write, so every
-// attempt of one operation gives a message the same dedupe-id.
-func TestRecords_DedupeIDFromRequestID(t *testing.T) {
-	w := &topicWriter{}
-	in := kafkaapi.WriteInput{Topic: "orders", Messages: []kafkaapi.Message{{Value: []byte("a")}, {Value: []byte("b")}}}
-	for range 2 { // two attempts
-		recs := w.records("req-1", in)
-		require.Len(t, recs, 2)
-		for i, want := range []string{"kafka-write-req-1-0", "kafka-write-req-1-1"} {
-			require.Equal(t, "orders", recs[i].Topic)
-			require.Len(t, recs[i].Headers, 1)
-			require.Equal(t, DedupeHeader, recs[i].Headers[0].Key)
-			require.Equal(t, want, string(recs[i].Headers[0].Value))
-		}
-	}
-	require.NotEqual(t, w.records("req-1", in)[0].Headers, w.records("req-2", in)[0].Headers, "another operation, another dedupe-id")
-}
-
-// writeKeyed writes n keyed messages, which spread over the partitions, through w with a ctx of
-// the given timeout, and returns how long it took and the error.
-func writeKeyed(t *testing.T, w *topicWriter, n int, timeout time.Duration) (time.Duration, error) {
+// writeValue writes value through w with a ctx of the given timeout, and returns where it was
+// written, how long it took and the error.
+func writeValue(t *testing.T, w *topicWriter, requestID, value string, timeout time.Duration) (kafkaapi.WriteOutput, time.Duration, error) {
 	t.Helper()
-	in := kafkaapi.WriteInput{Topic: testenv.Topic}
-	for i := range n {
-		in.Messages = append(in.Messages, kafkaapi.Message{Key: fmt.Appendf(nil, "key-%d", i), Value: fmt.Appendf(nil, "%d", i)})
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	start := time.Now()
-	_, err := w.write(ctx, "req", in)
-	return time.Since(start), err
+	out, err := w.write(ctx, requestID, kafkaapi.WriteInput{Topic: testenv.Topic, Value: []byte(value)})
+	return out, time.Since(start), err
 }
 
-// refusingFirst is a Kafka whose partition 1 refuses its first n writes with UNKNOWN_SERVER_ERROR,
-// which kgo marks final but writeAll tries again, and a topicWriter for it.
+// The message's dedupe-id is kafka-write-<request ID>: the same on every attempt of one operation,
+// different for another. The output is the partition and offset Kafka wrote the message at.
+func TestWrite_DedupeIDAndWhereWritten(t *testing.T) {
+	cfg := testenv.Kafka(t)
+	writer, err := kafka.NewWriter(cfg)
+	require.NoError(t, err)
+	t.Cleanup(writer.Close)
+	w := newTopicWriter(writer, []string{testenv.Topic})
+
+	outs := map[string]kafkaapi.WriteOutput{}
+	for _, v := range []string{"a", "b", "c"} {
+		requestID := "req-1" // a and b: two attempts of one operation
+		if v == "c" {
+			requestID = "req-2"
+		}
+		out, _, err := writeValue(t, w, requestID, v, 10*time.Second)
+		require.NoError(t, err)
+		outs[v] = out
+	}
+
+	recs := consume(t, cfg, 3)
+	require.Len(t, recs, 3)
+	dedupe := map[string]string{}
+	for _, r := range recs {
+		v := string(r.Value)
+		require.Equal(t, kafkaapi.WriteOutput{Partition: int64(r.Partition), Offset: r.Offset}, outs[v], "message %s", v)
+		require.Equal(t, []kgo.RecordHeader{{Key: DedupeHeader, Value: r.Headers[0].Value}}, r.Headers)
+		dedupe[v] = string(r.Headers[0].Value)
+	}
+	require.Equal(t, map[string]string{"a": "kafka-write-req-1", "b": "kafka-write-req-1", "c": "kafka-write-req-2"}, dedupe)
+}
+
+// refusingFirst is a Kafka that refuses its first n writes with UNKNOWN_SERVER_ERROR, which kgo
+// marks final but writeOnce tries again, and a topicWriter for it.
 func refusingFirst(t *testing.T, n int32) (*topicWriter, kafka.Config, *atomic.Int32) {
 	t.Helper()
 	var refused atomic.Int32
-	cfg, _ := testenv.Refusing(t, func(p int32) bool { return p == 1 && refused.Add(1) <= n }, kerr.UnknownServerError)
+	cfg, _ := testenv.Refusing(t, func(int32) bool { return refused.Add(1) <= n }, kerr.UnknownServerError)
 	writer, err := kafka.NewWriter(cfg)
 	require.NoError(t, err)
 	t.Cleanup(writer.Close)
 	return newTopicWriter(writer, []string{testenv.Topic}), cfg, &refused
 }
 
-// requireEachOnce checks every one of the n messages is in the topic exactly once.
-func requireEachOnce(t *testing.T, cfg kafka.Config, n int, except ...int) {
+// requireWritten checks the topic holds exactly the given values, each once.
+func requireWritten(t *testing.T, cfg kafka.Config, want ...string) {
 	t.Helper()
-	var want []string
-	for i := range n {
-		if !slices.Contains(except, i) {
-			want = append(want, fmt.Sprint(i))
-		}
+	if len(want) > 0 {
+		require.ElementsMatch(t, want, values(consume(t, cfg, len(want))), "each once")
 	}
-	got := values(consume(t, cfg, len(want)))
-	require.ElementsMatch(t, want, got, "each once")
-
 	// And nothing more: the topic's partitions end after exactly that many records.
 	cl, err := kgo.NewClient(kgo.SeedBrokers(cfg.Brokers...))
 	require.NoError(t, err)
@@ -88,79 +91,73 @@ func requireEachOnce(t *testing.T, cfg kafka.Config, n int, except ...int) {
 	require.Equal(t, int64(len(want)), total, "no message written twice")
 }
 
-// A failure a moment later can get past is tried again at once, with only the failed records:
-// every message is written exactly once.
-func TestWriteAll_RetriesOnlyTheFailedAtOnce(t *testing.T) {
-	w, cfg, _ := refusingFirst(t, 1)
-	took, err := writeKeyed(t, w, 30, 8*time.Second)
+// A failure a moment later can get past is tried again at once, and the message is written once.
+func TestWriteOnce_RetriesAtOnce(t *testing.T) {
+	w, cfg, refused := refusingFirst(t, 1)
+	_, took, err := writeValue(t, w, "req", "m", 8*time.Second)
 	require.NoError(t, err)
 	require.Less(t, took, 2*time.Second, "the second try is at once")
-	requireEachOnce(t, cfg, 30)
+	require.Equal(t, int32(2), refused.Load(), "two tries")
+	requireWritten(t, cfg, "m")
 }
 
 // If the second try fails too, the third waits until halfway to the deadline.
-func TestWriteAll_ThirdTryAtHalfway(t *testing.T) {
-	w, cfg, _ := refusingFirst(t, 2)
-	took, err := writeKeyed(t, w, 30, 4*time.Second)
+func TestWriteOnce_ThirdTryAtHalfway(t *testing.T) {
+	w, cfg, refused := refusingFirst(t, 2)
+	_, took, err := writeValue(t, w, "req", "m", 4*time.Second)
 	require.NoError(t, err)
 	require.InDelta(t, 2*time.Second, took, float64(500*time.Millisecond), "halfway to the 4s deadline")
-	requireEachOnce(t, cfg, 30)
+	require.Equal(t, int32(3), refused.Load(), "three tries")
+	requireWritten(t, cfg, "m")
 }
 
-// After three tries the failure is final: Rejected, listing only the failed records, and every
-// other message was written once.
-func TestWriteAll_FinalAfterThreeTries(t *testing.T) {
+// After three tries the failure is final: Rejected, with Kafka's error, and nothing was written.
+func TestWriteOnce_FinalAfterThreeTries(t *testing.T) {
 	w, cfg, refused := refusingFirst(t, 1000)
-	took, err := writeKeyed(t, w, 30, 4*time.Second)
+	_, took, err := writeValue(t, w, "req", "m", 4*time.Second)
 	require.ErrorIs(t, err, kafka.ErrRejected)
-	var we *kafka.WriteError
-	require.ErrorAs(t, err, &we)
+	require.ErrorIs(t, err, kerr.UnknownServerError)
 	require.Equal(t, int32(3), refused.Load(), "three tries")
 	require.Less(t, took, 3*time.Second)
-	var failed []int
-	for _, f := range we.Failures {
-		require.True(t, f.Rejected)
-		require.False(t, f.RetrySoon)
-		require.ErrorIs(t, f.Err, kerr.UnknownServerError)
-		failed = append(failed, f.Index)
-	}
-	require.NotEmpty(t, failed)
-	require.Less(t, len(failed), 30)
-	requireEachOnce(t, cfg, 30, failed...)
+	requireWritten(t, cfg)
+
+	var he *nexus.HandlerError
+	require.ErrorAs(t, handlerError(err), &he)
+	require.False(t, he.Retryable())
 }
 
-// A write that wrote some messages ends with a final error, so its caller resends only the rest;
-// one that wrote none is retried by the caller's server.
-func TestHandlerError_PartlyWrittenIsFinal(t *testing.T) {
-	transient := errors.New("REQUEST_TIMED_OUT")
-	partly := &kafka.WriteError{Records: 3, Failures: []kafka.RecordFailure{{Index: 1, Err: transient}}}
+// Rejected is a final handler error with a Rejected ApplicationError cause and no details; any
+// other error is a retryable UNAVAILABLE one, which the caller's server retries.
+func TestHandlerError(t *testing.T) {
+	rejected := fmt.Errorf("%w: %w", kafka.ErrRejected, kerr.MessageTooLarge)
 	var he *nexus.HandlerError
-	require.ErrorAs(t, handlerError(partly), &he)
+	require.ErrorAs(t, handlerError(rejected), &he)
 	require.False(t, he.Retryable())
+	require.Contains(t, he.Message, "MESSAGE_TOO_LARGE")
 	var appErr *temporal.ApplicationError
 	require.ErrorAs(t, he, &appErr)
-	require.Equal(t, ErrorTypePartlyWritten, appErr.Type())
-	var details kafkaapi.WriteFailures
-	require.NoError(t, appErr.Details(&details))
-	require.Equal(t, []kafkaapi.WriteFailure{{Index: 1, Reason: "REQUEST_TIMED_OUT"}}, details.Failures)
+	require.Equal(t, ErrorTypeRejected, appErr.Type())
+	require.True(t, appErr.NonRetryable())
+	require.False(t, appErr.HasDetails())
 
-	none := &kafka.WriteError{Records: 2, Failures: []kafka.RecordFailure{{Index: 0, Err: transient}, {Index: 1, Err: transient}}}
-	require.ErrorAs(t, handlerError(none), &he)
-	require.True(t, he.Retryable(), "nothing was written: retrying duplicates nothing")
+	transient := errors.New("REQUEST_TIMED_OUT")
+	require.ErrorAs(t, handlerError(transient), &he)
+	require.True(t, he.Retryable())
 	require.Equal(t, nexus.HandlerErrorTypeUnavailable, he.Type)
+	require.ErrorIs(t, he, transient)
+	require.NotErrorAs(t, he, &appErr, "no Rejected cause")
 }
 
-// A write to a topic not on the list is Rejected before anything is sent to Kafka, with every
-// message listed, and its message never shows the topics that are allowed.
+// A write to a topic not on the list is Rejected before anything is sent to Kafka, and its message
+// never shows the topics that are allowed.
 func TestWrite_TopicNotAllowed(t *testing.T) {
 	writer, err := kafka.NewWriter(kafka.Config{Brokers: []string{"127.0.0.1:1"}}) // never reached
 	require.NoError(t, err)
 	t.Cleanup(writer.Close)
 	w := newTopicWriter(writer, []string{"orders", "billing"})
-	in := kafkaapi.WriteInput{Topic: "payroll", Messages: []kafkaapi.Message{{Value: []byte("a")}, {Value: []byte("b")}, {Value: []byte("c")}}}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	_, err = w.write(ctx, "req", in)
+	_, err = w.write(ctx, "req", kafkaapi.WriteInput{Topic: "payroll", Value: []byte("a")})
 	require.Error(t, err)
 
 	var he *nexus.HandlerError
@@ -172,8 +169,5 @@ func TestWrite_TopicNotAllowed(t *testing.T) {
 	require.Equal(t, `topic "payroll" isn't one this Outbound Connector writes to`, appErr.Message())
 	require.NotContains(t, he.Message, "orders")
 	require.NotContains(t, he.Message, "billing")
-	var details kafkaapi.WriteFailures
-	require.NoError(t, appErr.Details(&details))
-	reason := `topic "payroll" isn't one this Outbound Connector writes to`
-	require.Equal(t, []kafkaapi.WriteFailure{{Index: 0, Reason: reason}, {Index: 1, Reason: reason}, {Index: 2, Reason: reason}}, details.Failures)
+	require.False(t, appErr.HasDetails())
 }

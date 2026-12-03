@@ -19,7 +19,7 @@ Connector and the Outbound Connector.
 
 | Program | Use it to | How it reaches Temporal |
 |---|---|---|
-| `inbound/` | Move every message from one or more topics into Temporal as it arrives. | For each route (a topic and its endpoint, in JSON), joins a Kafka consumer group and starts one standalone Nexus operation per partition of each batch, through the route's Nexus endpoint, on a service you implement: `KafkaMessageReceiver.receive`. One-way: it never receives results. |
+| `inbound/` | Move every message from one or more topics into Temporal as it arrives. | For each route (a topic and its endpoint, in JSON), joins a Kafka consumer group and starts one standalone Nexus operation per message, one message at a time, through the route's Nexus endpoint, on a service you implement: `KafkaMessageReceiver.receive`. One-way: it never receives results. |
 | `outbound/` | Let workflows write to Kafka. | Serves `KafkaService.write` as a Nexus operation behind a Nexus endpoint. Workflows call it, naming a topic on its allowlist (`KAFKA_TOPICS`). |
 
 Choose by the user's need. To consume a topic, use the Inbound Connector: the Outbound Connector
@@ -62,15 +62,15 @@ selected Temporal profile file sets beside each `TEMPORAL_*` field.
 ## Run the Inbound Connector
 
 1. **Implement the receiver.** `KafkaMessageReceiver.receive` is a Nexus service the user writes,
-   in any Temporal SDK with Nexus handlers. Its input is `ReceiveInput{records: [Record...]}`:
-   messages from one partition, in offset order (schema in `kafka.nexusrpc.yaml`; Go types in
-   `generated/kafkaapi`; bytes are base64 in JSON). Its output is empty. Back it with a workflow,
+   in any Temporal SDK with Nexus handlers. Its input is one `Record` (`topic`, `partition`,
+   `offset`, `timestamp`, `key`, `value`, `tombstone`, `headers`; schema in `kafka.nexusrpc.yaml`;
+   Go types in `generated/kafkaapi`; bytes are base64 in JSON). Its output is empty. Back it with a workflow,
    so the work is durable and isn't bound by a synchronous handler's deadline (under 10 seconds).
    `test/inboundreceiver/main.go` is a working Go example to copy. One receiver can serve several
    routes (each record names its `topic`).
-2. **Make the receiver idempotent.** Delivery is at least once, and batches can overlap when
-   redelivered. Drop messages already handled using `topic` + `partition` + `offset`. If
-   duplicates are unacceptable, set the route's `batchSize` to 1.
+2. **Make the receiver idempotent.** Delivery is at least once. A message read again (crash,
+   rebalance, failed commit) gets the same operation ID, so it never starts a second operation,
+   but drop messages already handled using `topic` + `partition` + `offset` all the same.
 3. **Create a Nexus endpoint** per receiver, targeting its namespace and task queue:
 
    ```bash
@@ -89,11 +89,10 @@ selected Temporal profile file sets beside each `TEMPORAL_*` field.
    ```json
    {
      "defaults": { "service": "KafkaMessageReceiver", "operation": "receive",
-                   "deadLetterTopic": "dead-letters", "batchSize": 100 },
+                   "deadLetterTopic": "dead-letters" },
      "routes": [
        { "topic": "orders", "endpoint": "orders-receiver", "group": "orders-reader" },
-       { "topic": "customers", "endpoint": "customers-receiver", "group": "customers-reader",
-         "ordering": "partition" }
+       { "topic": "customers", "endpoint": "customers-receiver", "group": "customers-reader" }
      ]
    }
    ```
@@ -101,11 +100,8 @@ selected Temporal profile file sets beside each `TEMPORAL_*` field.
    Fields (built-in default): `topic`, `endpoint`, `group` (required, routes only: the consumer
    group, used as is), `service` and `operation` (required, on the route or in `defaults`; the
    contract's are `KafkaMessageReceiver` and `receive`), `startFrom` (`oldest` or `newest`), `deadLetterTopic`, `deleteDeadLetters`
-   (`false`), `batchSize` (100), `batchTimeLimit` (`"0s"`; `"1s"` lets batches fill on a quiet
-   topic, which costs fewer operations), `operationTimeout` (`"24h"`), `maxInputBytes`,
-   `maxMessagesPerMinute` (0, no limit; per route and per process, at least `batchSize`),
-   `ordering` (`none`, or `partition` to process each partition in order; see
-   `docs/how-it-works.md#ordering`). Strict: unknown keys are errors. `""` or `null` is the same as
+   (`false`), `operationTimeout` (`"24h"`),
+   `maxMessagesPerMinute` (0, no limit; per route and per process). Strict: unknown keys are errors. `""` or `null` is the same as
    leaving a field out. On a route, `deadLetterTopic` or `deleteDeadLetters` replaces the other
    from `defaults`. No two routes may share a topic or a consumer group. `docs/setup.md#inbound-routes`
    has the full table and example; `make configui`'s **Insert example** fills one in.
@@ -122,7 +118,9 @@ selected Temporal profile file sets beside each `TEMPORAL_*` field.
    lists every variable. It starts no route until Kafka has every route's topic and dead-letter
    topic.
 7. **Scale out** by running more Inbound Connectors with the same routes, up to one per partition.
-   Every process runs every route; split a busy topic into its own deployment.
+   Each route reads one message at a time, roughly one operation start per round trip to Temporal
+   per process, so this is how to go faster. Every process runs every route; split a busy topic
+   into its own deployment.
 
 ## Run the Outbound Connector
 
@@ -151,10 +149,14 @@ selected Temporal profile file sets beside each `TEMPORAL_*` field.
 
 3. **Call it from a workflow** with a Nexus client for `KafkaService` on that endpoint.
    `test/nexuscaller/workflows.go` (`WriterWorkflow`) is a working Go example to copy. `write`
-   takes `topic` (required; one in `KAFKA_TOPICS`) and `messages: [{key?, value, headers?}]` and
-   returns `written`. Each message gets a `dedupe-id` header that stays the same when the write is
-   retried. **Give the call a timeout** (`ScheduleToCloseTimeout`): the caller's Temporal server
+   writes one message: it takes `{topic, key?, value, headers?}` (`topic` required, one in
+   `KAFKA_TOPICS`; `key` and `value` base64 in JSON) and returns `{partition, offset}`. The message
+   gets a `dedupe-id` header that stays the same when the write is retried. **Give the call a timeout** (`ScheduleToCloseTimeout`): the caller's Temporal server
    retries a failed write until it, and nothing else stops the retries.
+
+   The contract once took several messages per operation (`write`'s `messages`, `receive`'s
+   `records`, the `PartlyWritten` error). That wire format is gone: callers and receivers built
+   against it must regenerate from `kafka.nexusrpc.yaml` (`docs/clients.md`).
 
 ## Encryption
 
@@ -171,21 +173,21 @@ encrypted, and the demo (`DEMO_ENCRYPTION_KEY`, `go run ./nexus-connector-shared
 
 - **Never share the Inbound Connector's consumer group** with any other live Kafka consumer. Each
   consumer group gets every message, so separate groups can read the same topic.
-- **Process a batch, not a message, when cost matters.** One activity or workflow per message
-  costs one billable Action per message.
+- **Every message costs at least one billable Action.** The Inbound Connector starts one Nexus
+  operation per message, and each `write` writes one. A route's `maxMessagesPerMinute` caps the
+  Inbound Connector's rate.
 - **The Inbound Connector won't dead-letter on outages.** Only messages too large for an
   operation's input go to the dead-letter topic. Every other error, such as Temporal unreachable or
   an endpoint that doesn't exist, is retried forever, and the stream waits. Read the Inbound
   Connector's log, not the dead-letter topic, to diagnose a stalled stream.
-- **Batches can be processed out of order** unless the route's `ordering` is `partition`. With it, each
-  partition's operations run one at a time, in order, at the cost of parallelism (one operation
-  per partition at a time); a failed operation is logged and the partition moves on. Order
-  covers only what the receiver's operation waits for: back it with a workflow. Either way, make the
+- **Messages can be processed out of order.** The Inbound Connector never waits for an operation
+  to complete, so two messages from one partition can run at once and finish in either order; a
+  receiver that needs order must restore it from the offsets. There is no ordered mode. Make the
   receiver idempotent per message (a workflow or activity ID from topic, partition and offset).
-- **An operation is never started twice, even after it fails.** Its messages were delivered; the
+- **An operation is never started twice, even after it fails.** Its message was delivered; the
   failure is handled in Temporal, never by the Inbound Connector running it again or
-  dead-lettering it. Don't add a retry or a dead letter for a failed operation. With the default
-  `ordering` `none`, the Inbound Connector doesn't even see failures in the receiver: a batch
+  dead-lettering it. Don't add a retry or a dead letter for a failed operation. The Inbound
+  Connector doesn't even see failures in the receiver: a message
   is committed once Temporal accepts its operation. Find failed ones with:
 
   ```bash
@@ -234,10 +236,12 @@ If configuration and Temporal are OK, both programs log:
    process exits non-zero. `docs/troubleshooting.md` explains each.
 
 Then:
-- **Inbound Connector:** `INFO Delivered batch topic=... records=N` per batch. `temporal nexus operation list
-  --namespace <Inbound Connector's namespace>` shows one operation per partition batch, with IDs
-  `kafka-<source>-<partition>-<first offset>-<last offset>`.
-- **Outbound Connector:** a caller's `write` returns `written`. A caller workflow that never
+- **Inbound Connector:** `temporal nexus operation list --namespace <Inbound Connector's namespace>`
+  shows one operation per message, with IDs `kafka-<source>-<partition>-<offset>` and summaries
+  `Kafka <topic>/<partition>/<offset>`. Each delivery logs `DEBUG Delivered message`, so at the
+  default level a healthy stream logs nothing per message.
+- **Outbound Connector:** a caller's `write` returns `{partition, offset}`, and the Outbound
+  Connector logs `Wrote message topic=... partition=... offset=...`. A caller workflow that never
   progresses usually means no worker is polling the caller's own task queue.
 
 ## Errors from `write`
@@ -247,34 +251,23 @@ caller's Temporal server gives a deadline (10 seconds by default, server dynamic
 `component.nexusoperations.request.timeout`). The write stops waiting for Kafka 1 second before it,
 to reply with the reason.
 
-- **Some or all messages not written, for good or after others were written**: the operation
-  fails at once, not retried, with Kafka's message and an `ApplicationError` as the cause (find it
-  with `errors.As`) of type:
-  - `Rejected`: Kafka refused a message for good (such as one over the broker's size limit, or
-    `TOPIC_AUTHORIZATION_FAILED`), or the write named a topic not in `KAFKA_TOPICS` (message
-    `topic "x" isn't one this Outbound Connector writes to`, nothing written, every message listed;
-    the allowlist is never shown to callers). Fix it before resending.
-  - `PartlyWritten`: some messages were written and the rest failed for a reason that may pass.
-    Resend them as they are. Retrying the whole write would write the others twice.
-
-  Its details are a `kafkaapi.WriteFailures`: every message not written, by `index` in
-  `messages`, with Kafka's `reason`. **Every message not listed was written**: resend only the
-  listed ones. Kafka accepts or refuses a partition's share of a batch as a whole, so a listed
-  message may have nothing wrong with it.
-- **Before giving up, a write tries again within the same attempt** the messages that failed with
-  an error kgo marks final but that a moment later can pass (`UNKNOWN_SERVER_ERROR`, the
-  idempotent producer's sequence and epoch errors): once at once, then once more halfway to the
-  attempt's deadline if that is still ahead. Only the failed messages are sent again. Within a
-  partition, a message sent again lands after the ones that were written, so order within a
-  partition can change.
+- **Refused for good**: the operation fails at once, not retried, with Kafka's message and an
+  `ApplicationError` of type `Rejected` as the cause (find it with `errors.As`; it has no details).
+  Kafka refused the message for good (such as one over the broker's size limit, or
+  `TOPIC_AUTHORIZATION_FAILED`), or the write named a topic not in `KAFKA_TOPICS` (message
+  `topic "x" isn't one this Outbound Connector writes to`; the allowlist is never shown to
+  callers). Nothing was written. Fix it before resending.
 
   ```go
   var appErr *temporal.ApplicationError
   if errors.As(err, &appErr) && appErr.Type() == "Rejected" {
-      var failed kafkaapi.WriteFailures
-      _ = appErr.Details(&failed) // failed.Failures[i].Index, .Reason
+      // the message wasn't written; appErr.Error() has Kafka's reason
   }
   ```
+- **Before giving up, a write tries again within the same attempt** if it failed with an error kgo
+  marks final but that a moment later can pass (`UNKNOWN_SERVER_ERROR`, the idempotent producer's
+  sequence and epoch errors): once at once, then once more halfway to the attempt's deadline if
+  that is still ahead. If it still fails, it is `Rejected`.
 - **Anything else** (Kafka unreachable, slow, or not acknowledging): a retryable `UNAVAILABLE`
   handler error. The caller's Temporal server retries it with its own backoff (1 second, growing to
   at most 1 hour between attempts; `component.nexusoperations.retryPolicy.*`) until the caller's
@@ -371,7 +364,7 @@ Needs Go SDK v1.50 or later (the standalone Nexus client).
     commit then can't let the next member choose `newest` again.
   - `Commit`, `Release`, and `Close` must call `AllowRebalance`, or leaving the group hangs.
   - `OnPartitionsCallbackBlocked` closes `RebalanceWanted()`. `Next` then returns early, and the
-    Inbound Connector `Release`s an undelivered batch: `SetOffsets` back to its first records, then
+    Inbound Connector `Release`s an undelivered message: `SetOffsets` back to it, then
     `AllowRebalance`.
 - `Identify` reads the cluster ID and topic ID with a plain client, since a new group client would
   join the group. `GroupMember.Identity` does the same through the member.
@@ -389,9 +382,8 @@ Needs Go SDK v1.50 or later (the standalone Nexus client).
 - `fetchErrors` logs `ErrDataLoss` and `ErrGroupSession`, which kgo recovers from, rather than
   failing.
 - `Record.tombstone` marks a null value; dead letters keep the null.
-- `batch` and `pollUntil` are the Inbound Connector's batching rule: count and time limit. The
-  Inbound Connector then splits each partition's records by encoded size
-  (the route's `maxInputBytes`).
+- `GroupMember.Next` polls for one record at a time (`PollRecords(ctx, 1)`) and returns a
+  `Message`, or an empty one when a rebalance is waiting.
 - `startOffset` and kgo's `ConsumeResetOffset` implement a route's `startFrom` for the Inbound
   Connector. The topic is an argument everywhere (`Identify`, `ReadLast`, `NewGroupMember`), not
   part of `Config`, since one process uses several. `TopicIdentity.Internal` marks a topic Kafka
@@ -407,51 +399,47 @@ Needs Go SDK v1.50 or later (the standalone Nexus client).
   for every route's topics, then `runReaders` runs them under `errgroup.WithContext`: the first
   error cancels the rest, and each reader closes its member (leaving its group) before
   `runReaders` returns.
-- `reader.run` loops: `Next`, then `deliver`, then `Commit`.
-  - `deliver` handles partitions in parallel. Each partition's records are split into as few
-    `ReceiveInput`s as fit the route's `maxInputBytes`, started in order.
+- `reader.run` loops: `Next`, then `deliver`, then `Commit`, one message at a time.
+  - `deliver` starts one operation whose input is the message's `Record`, with the summary
+    `Kafka <topic>/<partition>/<offset>`.
   - `Commit` uses a context that survives shutdown.
 - `reader` sends each operation through a `nexussend.Sender` built by `layers` in `main.go`:
   `RateLimited` (only with the route's `maxMessagesPerMinute`) around `Retrying` around `Nexus`.
-  The rate limit is outside the retries so a batch counts once, and per route.
-- Only two things go to the dead-letter topic: an `InvalidArgument` saying the input exceeds the
-  size limit (`refusedAsTooLarge`; a part of several records is first split in half and retried),
-  and single messages over the route's `maxInputBytes`. The size check is local because gRPC's own
-  too-large error is an internal SDK type. Every other error retries forever, so an outage stalls
+  The rate limit is outside the retries so a message counts once, and per route.
+- Only one thing goes to the dead-letter topic: a message whose start the server refuses with an
+  `InvalidArgument` saying the input exceeds the size limit (`refusedAsTooLarge`). The check is
+  local because gRPC's own too-large error is an internal SDK type. Every other error retries forever, so an outage stalls
   the stream instead of draining it into dead letters. A route's `deleteDeadLetters`
   makes `deadLetter` log and skip instead.
 - `reportStatus` (`status.go`) logs, per route, `Waiting for messages` with the member's partitions every
   `INBOUND_STATUS_INTERVAL` (5m; 0 off) in which nothing was delivered.
-- The operation ID (`operationid.go`) is `kafka-<source>-<partition>-<first>-<last>`. `sourceKey` hashes cluster ID,
+- The operation ID (`operationid.go`) is `kafka-<source>-<partition>-<offset>`. `sourceKey` hashes cluster ID,
   topic ID, topic, and group as a JSON array, which can't be ambiguous, and the identity is
-  fetched for every batch. A redelivered batch can end at another offset and get a new ID, so
-  batches can duplicate messages; `batchSize` 1 rules that out.
+  fetched for every message. A message read again gets the same ID, so it is never delivered to
+  two operations.
 
 **`outbound/`**
 - One process serves the topics in `KAFKA_TOPICS` behind one endpoint. `topicWriter` holds them as
   a set; `write` refuses any other topic with `topicNotAllowed` before sending anything, which
-  `handlerError` maps to `Rejected` with every message in `WriteFailures`. Its message never lists
-  the allowed topics.
+  `handlerError` maps to `Rejected`. Its message never lists the allowed topics.
 - `write` is a synchronous Nexus operation (`nexus.NewSyncOperation` in `service.go`), with no
   activity or workflow. One worker on `NEXUS_TASK_QUEUE` serves the Nexus service; nothing is
   registered as an activity. It writes with a deadline `replyMargin` (1 second) before the Nexus
   request's, so it can reply with the reason.
-- `topicWriter.records` (`write.go`) adds the header `dedupe-id: kafka-write-<Nexus request ID>-<i>`.
+- `topicWriter.write` (`write.go`) adds the header `dedupe-id: kafka-write-<Nexus request ID>` and
+  returns the partition and offset Kafka wrote the message at.
   The caller's server stores the request ID with the operation, so it is the same on every attempt.
-- `kafka.Writer.Write` returns a `*kafka.WriteError` listing each record not written (index, Kafka's
-  error, whether retrying could fix it); it wraps `ErrRejected` if any record was rejected. Every
-  record not listed was acknowledged. A record is `Rejected` when kgo marks its error not
+- `kafka.Writer.Write` writes one record; its error wraps `ErrRejected` when kgo marks it not
   retriable, except `retriedSoon` (`UNKNOWN_SERVER_ERROR` and the idempotent producer's sequence
-  and epoch errors), which are `RetrySoon` instead. `NewWriter` sets kgo's `MetadataMinAge` to
+  and epoch errors), for which `kafka.RetrySoon` is true instead. `NewWriter` sets kgo's `MetadataMinAge` to
   250ms: after a retryable error kgo refreshes metadata and checks the context only then, and at
   its 5-second default a write overran its deadline and the Nexus request with it.
-- `topicWriter.writeAll` (`write.go`) makes up to three tries within the attempt, sending again
-  only the `RetrySoon` records (at once, then at halfway to the deadline), and maps each try's
-  failures back to the original indexes (`merge`); `finalize` makes any left over `Rejected`.
-- `handlerError` (`errors.go`) maps `kafka.ErrRejected` to a non-retryable handler error with a
-  `Rejected` `ApplicationError` cause, a write that wrote some messages but not all to
-  `PartlyWritten` (both final, details a `kafkaapi.WriteFailures` from `writeFailures`), and a
-  write that wrote nothing to a retryable `UNAVAILABLE` one, which the caller's server retries
+- `topicWriter.writeOnce` (`write.go`) makes up to three tries within the attempt while the error
+  is `RetrySoon` (at once, then at halfway to the deadline); one left after the last try wraps
+  `ErrRejected`.
+- `handlerError` (`errors.go`) maps `kafka.ErrRejected` and `topicNotAllowed` to a non-retryable
+  handler error with a `Rejected` `ApplicationError` cause (no details), and anything else to a
+  retryable `UNAVAILABLE` one, which the caller's server retries
   until the caller's operation times out.
 
 **`setup/`**
@@ -487,14 +475,10 @@ Needs Go SDK v1.50 or later (the standalone Nexus client).
 - `Nexus` starts operations with `USE_EXISTING` and `REJECT_DUPLICATE`: an ID is never run twice,
   even if its operation failed. `NexusOperationExecutionAlreadyStarted` counts as sent;
   `refusedAsTooLarge` maps the server's size refusal to `ErrTooLarge`.
-- With `wait` (a route's `ordering` `partition`), `Nexus.Send` also waits on the handle's `Get` (for an
-  already-started ID, a handle from `GetNexusOperationHandle`). If `Get` fails and `Describe` says
-  the operation has closed, it returns `ErrFailed`, whatever the failure; `reader` logs an ERROR and
-  commits past it, with no dead letter. Otherwise (Temporal unreachable while waiting) it returns
-  the error to be retried, and the retry's start attaches to the operation or finds it closed.
-- `Retrying` retries every error but `ErrTooLarge` and `ErrFailed` forever, with `Backoff`, until ctx
+- `Retrying` retries every error but `ErrTooLarge` forever, with `Backoff`, until ctx
   ends. A retry never runs a closed operation again.
-- `RateLimited` is a token bucket (`golang.org/x/time/rate`): `perMinute`, burst = the batch size.
+- `RateLimited` is a token bucket (`golang.org/x/time/rate`): `NewRateLimited(next, perMinute)`,
+  burst 1, one message per operation.
   It reserves and waits itself, so a wait ends only when ctx does, and cancels the reservation if
   it does, so unsent messages aren't counted.
 
@@ -528,9 +512,11 @@ Needs Go SDK v1.50 or later (the standalone Nexus client).
 
 **`test/`** (test only)
 - `testenv`: kfake plus a dev server with both namespaces.
-- `nexuscaller`: `WriterWorkflow` writes messages to a topic through the Outbound Connector's
-  endpoint (`Endpoint`); the starter's `write` command (`-topic`, `-endpoint`) starts it.
-- `inboundreceiver`: the example receiver.
+- `nexuscaller`: `WriterWorkflow` writes one message to a topic through the Outbound Connector's
+  endpoint (`Endpoint`) and returns the `WriteOutput`; the starter's `write` command (`-topic`,
+  `-endpoint`, exactly one message) starts it.
+- `inboundreceiver`: the example receiver. `ReceiveWorkflow(ctx, kafkaapi.Record)` logs the
+  message, with workflow ID `kafka-message-<topic>-<partition>-<offset>`.
 - `nexus-connector-shared/test/encryption`: the demo AES-GCM codec (`DEMO_ENCRYPTION_KEY`) and `codecserver`. The caller and the
   receiver use it in blocks marked `BEGIN ENCRYPTION (optional)` / `END ENCRYPTION (optional)`, plus
   an import marked `ENCRYPTION (optional)`; deleting them leaves working code.
@@ -541,6 +527,4 @@ Needs Go SDK v1.50 or later (the standalone Nexus client).
 ### Testing notes
 
 - kfake sometimes answers a fetch only when the client's 5-second fetch wait ends, even with
-  records available. Tests that expect a partial batch at a deadline use `partialWait` (6
-  seconds). Tests that expect records use a batch size equal to the records expected, so they
-  return as soon as those arrive.
+  records available, so a test waiting for a message needs a timeout longer than 5 seconds.

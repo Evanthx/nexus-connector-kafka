@@ -97,17 +97,13 @@ func describeRoute(i int, r setup.Route) string {
 	if r.DeleteDeadLetters {
 		deadLetters = "dead letters deleted"
 	}
-	ordering, rate := "none", "no rate limit"
-	if r.Ordered {
-		ordering = "partition"
-	}
+	rate := "no rate limit"
 	if r.MaxMessagesPerMinute > 0 {
 		rate = fmt.Sprintf("at most %d messages a minute", r.MaxMessagesPerMinute)
 	}
-	return fmt.Sprintf("Route %d: topic %q to endpoint %q (%s/%s), group %q, start from %s, batches of up to %d "+
-		"waiting up to %s, operations allowed %s, inputs up to %d bytes, %s, ordering %s, %s.",
-		i, r.Topic, r.Endpoint, r.Service, r.Operation, r.Group, r.StartFrom, r.BatchSize, r.BatchTimeLimit,
-		r.OperationTimeout, r.MaxInputBytes, rate, ordering, deadLetters)
+	return fmt.Sprintf("Route %d: topic %q to endpoint %q (%s/%s), group %q, start from %s, one operation per message, "+
+		"operations allowed %s, %s, %s.",
+		i, r.Topic, r.Endpoint, r.Service, r.Operation, r.Group, r.StartFrom, r.OperationTimeout, rate, deadLetters)
 }
 
 // checkEndpoints looks up each route's endpoint in Temporal, connecting as the program would.

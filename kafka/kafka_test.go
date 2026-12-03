@@ -3,6 +3,7 @@ package kafka
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"strings"
 	"sync"
@@ -17,11 +18,6 @@ import (
 )
 
 const testTopic = "events"
-
-// partialWait is the time limit for tests that expect a partial batch when it passes. It is longer
-// than the client's 5-second fetch wait, because the in-memory Kafka sometimes answers a fetch only
-// when that wait ends, even when it has records.
-const partialWait = 6 * time.Second
 
 // newCluster starts an in-memory Kafka cluster with a three-partition topic.
 func newCluster(t *testing.T) Config {
@@ -73,14 +69,6 @@ func writeAt(cfg Config, partition int32, at time.Time, values ...string) error 
 	return cl.ProduceSync(context.Background(), recs...).FirstErr()
 }
 
-func values(recs []kafkaapi.Record) []string {
-	out := make([]string, len(recs))
-	for i, r := range recs {
-		out[i] = string(r.Value)
-	}
-	return out
-}
-
 func TestStartOffset(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -116,58 +104,94 @@ func newMemberFrom(t *testing.T, cfg Config, group string, startFrom StartFrom) 
 	return m
 }
 
-// With no time limit, Next waits for records and returns as soon as some arrive.
-func TestGroupMember_NoTimeLimitWaitsForRecords(t *testing.T) {
+// next reads the next message, failing the test if none comes within 30 seconds.
+func next(t *testing.T, m *GroupMember) Message {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	msg, err := m.Next(ctx)
+	require.NoError(t, err)
+	require.False(t, msg.Empty(), "no rebalance is waiting")
+	return msg
+}
+
+// join makes m join the group and settle where it starts: Next joins the group as it polls, and
+// waits here for a message that doesn't come.
+func join(t *testing.T, m *GroupMember) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	msg, err := m.Next(ctx)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.True(t, msg.Empty())
+}
+
+// keepReading reads and commits m's messages in the background until the test ends, so m takes
+// part in the group's rebalances.
+func keepReading(t *testing.T, m *GroupMember) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	t.Cleanup(func() { cancel(); <-done })
+	go func() {
+		defer close(done)
+		for {
+			msg, err := m.Next(ctx)
+			if err != nil {
+				return
+			}
+			_ = m.Commit(ctx, msg)
+		}
+	}()
+}
+
+// Next waits for a message and returns as soon as one arrives.
+func TestGroupMember_WaitsForAMessage(t *testing.T) {
 	cfg := newCluster(t)
 	m := newMember(t, cfg, "g")
 
 	produceAfter(t, cfg, 300*time.Millisecond, 1, "first")
-	b, err := m.Next(context.Background(), 100, 0)
-	require.NoError(t, err)
-	require.Equal(t, []string{"first"}, values(b.Records))
+	msg := next(t, m)
+	require.Equal(t, "first", string(msg.Record.Value))
+	require.EqualValues(t, 1, msg.Record.Partition)
 }
 
-func TestGroupMember_BatchSizeAndTimeLimit(t *testing.T) {
+// Next returns one message at a time, in offset order.
+func TestGroupMember_OneMessageAtATimeInOffsetOrder(t *testing.T) {
 	cfg := newCluster(t)
-	produce(t, cfg, 0, "m0", "m1", "m2")
+	produce(t, cfg, 0, "m0", "m1", "m2", "m3")
 	m := newMember(t, cfg, "g")
 
-	b, err := m.Next(context.Background(), 2, 10*time.Second)
-	require.NoError(t, err)
-	require.Equal(t, []string{"m0", "m1"}, values(b.Records))
-	require.NoError(t, m.Commit(context.Background(), b))
-
-	start := time.Now()
-	b, err = m.Next(context.Background(), 2, partialWait)
-	require.NoError(t, err)
-	require.Equal(t, []string{"m2"}, values(b.Records))
-	require.GreaterOrEqual(t, time.Since(start), partialWait)
-	require.NoError(t, m.Commit(context.Background(), b))
-
-	b, err = m.Next(context.Background(), 2, 500*time.Millisecond)
-	require.NoError(t, err)
-	require.Empty(t, b.Records)
+	for i := range 4 {
+		msg := next(t, m)
+		require.Equal(t, fmt.Sprintf("m%d", i), string(msg.Record.Value))
+		require.Equal(t, testTopic, msg.Record.Topic)
+		require.EqualValues(t, 0, msg.Record.Partition)
+		require.EqualValues(t, i, msg.Record.Offset)
+		require.NoError(t, m.Commit(context.Background(), msg))
+	}
 }
 
-// Committed records aren't read again by the group; uncommitted ones are, by the next member.
+// Committed messages aren't read again by the group; an uncommitted one is, by the next member.
 func TestGroupMember_CommitIsWhereTheGroupResumes(t *testing.T) {
 	cfg := newCluster(t)
 	produce(t, cfg, 0, "m0", "m1", "m2", "m3")
 
 	first := newMember(t, cfg, "g")
-	b, err := first.Next(context.Background(), 2, 5*time.Second)
-	require.NoError(t, err)
-	require.NoError(t, first.Commit(context.Background(), b))
-	b, err = first.Next(context.Background(), 1, 5*time.Second)
-	require.NoError(t, err)
-	require.Equal(t, []string{"m2"}, values(b.Records))
+	for _, want := range []string{"m0", "m1"} {
+		msg := next(t, first)
+		require.Equal(t, want, string(msg.Record.Value))
+		require.NoError(t, first.Commit(context.Background(), msg))
+	}
+	msg := next(t, first)
+	require.Equal(t, "m2", string(msg.Record.Value))
 	first.Close() // without committing m2
 
 	second := newMember(t, cfg, "g")
-	// The batch size is the number of records left, so this returns as soon as they arrive.
-	b, err = second.Next(context.Background(), 2, 30*time.Second)
-	require.NoError(t, err)
-	require.Equal(t, []string{"m2", "m3"}, values(b.Records))
+	msg = next(t, second)
+	require.Equal(t, "m2", string(msg.Record.Value))
+	require.NoError(t, second.Commit(context.Background(), msg))
+	require.Equal(t, "m3", string(next(t, second).Record.Value))
 }
 
 func TestGroupMember_StartFromNewest(t *testing.T) {
@@ -175,82 +199,74 @@ func TestGroupMember_StartFromNewest(t *testing.T) {
 	produce(t, cfg, 0, "old")
 	m := newMemberFrom(t, cfg, "g", StartFromNewest)
 
-	b, err := m.Next(context.Background(), 10, time.Second)
-	require.NoError(t, err)
-	require.Empty(t, b.Records)
+	join(t, m)
 	produce(t, cfg, 0, "new")
-	b, err = m.Next(context.Background(), 1, 30*time.Second)
-	require.NoError(t, err)
-	require.Equal(t, []string{"new"}, values(b.Records))
+	require.Equal(t, "new", string(next(t, m).Record.Value))
 }
 
-// A batch released before the group ever committed survives a handoff, even starting from newest:
-// the member commits the start it chose before consuming, so the next member starts there too
-// rather than at the end, past the released batch.
-func TestGroupMember_ReleasedFirstBatchSurvivesAHandoff(t *testing.T) {
+// A message released before the group ever committed survives a handoff, even starting from
+// newest: the member commits the start it chose before consuming, so the next member starts there
+// too rather than at the end, past the released message.
+func TestGroupMember_ReleasedFirstMessageSurvivesAHandoff(t *testing.T) {
 	cfg := newCluster(t)
 	first, err := NewGroupMember(cfg, testTopic, "g", StartFromNewest)
 	require.NoError(t, err)
-	empty, err := first.Next(context.Background(), 10, time.Second) // joins at the end
-	require.NoError(t, err)
-	require.NoError(t, first.Commit(context.Background(), empty))
+	join(t, first) // joins at the end
 
 	produce(t, cfg, 0, "must-survive")
-	b, err := first.Next(context.Background(), 1, 30*time.Second)
-	require.NoError(t, err)
-	require.Equal(t, []string{"must-survive"}, values(b.Records))
-	first.Release(b)
+	msg := next(t, first)
+	require.Equal(t, "must-survive", string(msg.Record.Value))
+	first.Release(msg)
 	first.Close()
 
-	next := newMember(t, cfg, "g")
-	again, err := next.Next(context.Background(), 1, 30*time.Second)
-	require.NoError(t, err)
-	require.Equal(t, []string{"must-survive"}, values(again.Records))
+	again := next(t, newMember(t, cfg, "g"))
+	require.Equal(t, "must-survive", string(again.Record.Value))
+	require.Equal(t, msg.Record.Offset, again.Record.Offset)
 }
 
-// A released batch is read again: the member's position goes back to the batch's first records.
-func TestGroupMember_ReleaseReadsTheBatchAgain(t *testing.T) {
+// A released message is read again: its partition is rewound to it.
+func TestGroupMember_ReleaseReadsTheMessageAgain(t *testing.T) {
 	cfg := newCluster(t)
 	produce(t, cfg, 0, "m0", "m1")
 	m := newMember(t, cfg, "g")
 
-	b, err := m.Next(context.Background(), 2, 30*time.Second)
-	require.NoError(t, err)
-	require.Equal(t, []string{"m0", "m1"}, values(b.Records))
-	m.Release(b)
-	again, err := m.Next(context.Background(), 2, 30*time.Second)
-	require.NoError(t, err)
-	require.Equal(t, []string{"m0", "m1"}, values(again.Records))
+	msg := next(t, m)
+	require.Equal(t, "m0", string(msg.Record.Value))
+	m.Release(msg)
+	again := next(t, m)
+	require.Equal(t, msg.Record, again.Record)
+	require.NoError(t, m.Commit(context.Background(), again))
+	require.Equal(t, "m1", string(next(t, m).Record.Value))
 }
 
-// When another member joins while a batch is out, RebalanceWanted says so, and a Next waiting out
-// its time limit returns what it has at once.
+// When another member joins while a message is out, RebalanceWanted says so; and a Next waiting
+// for a message returns an empty Message at once.
 func TestGroupMember_RebalanceWanted(t *testing.T) {
 	cfg := newCluster(t)
 	produce(t, cfg, 0, "m0")
 	first := newMember(t, cfg, "g")
-	b, err := first.Next(context.Background(), 1, 30*time.Second)
-	require.NoError(t, err)
+	msg := next(t, first)
 
-	second := newMember(t, cfg, "g")
-	go func() { _, _ = second.Next(context.Background(), 1, 0) }() // polling is what joins the group
+	keepReading(t, newMember(t, cfg, "g")) // polling is what joins the group
 	select {
 	case <-first.RebalanceWanted():
 	case <-time.After(30 * time.Second):
 		t.Fatal("no rebalance wanted")
 	}
-	require.NoError(t, first.Commit(context.Background(), b))
+	require.NoError(t, first.Commit(context.Background(), msg))
 
-	produce(t, cfg, 0, "m1")
 	start := time.Now()
-	third := newMember(t, cfg, "g")
-	go func() { _, _ = third.Next(context.Background(), 1, 0) }()
-	_, err = first.Next(context.Background(), 100, 2*time.Minute)
+	keepReading(t, newMember(t, cfg, "g"))
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	empty, err := first.Next(ctx)
 	require.NoError(t, err)
-	require.Less(t, time.Since(start), time.Minute, "returned before the time limit")
+	require.True(t, empty.Empty(), "no message is left to read")
+	require.Less(t, time.Since(start), time.Minute, "returned when the rebalance was wanted")
+	require.NoError(t, first.Commit(context.Background(), empty))
 }
 
-// A tombstone (a null value) and an empty value stay apart, through a batch and into a dead letter.
+// A tombstone (a null value) and an empty value stay apart, through a read and into a dead letter.
 func TestTombstone(t *testing.T) {
 	cfg := newCluster(t)
 	cl, err := kgo.NewClient(cfg.clientOpts(kgo.RecordPartitioner(kgo.ManualPartitioner()))...)
@@ -261,10 +277,10 @@ func TestTombstone(t *testing.T) {
 		&kgo.Record{Topic: testTopic, Key: []byte("k"), Value: []byte{}},
 	).FirstErr())
 
-	b, err := newMember(t, cfg, "g").Next(context.Background(), 2, 0)
-	require.NoError(t, err)
-	require.Len(t, b.Records, 2)
-	tombstone, empty := b.Records[0], b.Records[1]
+	m := newMember(t, cfg, "g")
+	first := next(t, m)
+	require.NoError(t, m.Commit(context.Background(), first))
+	tombstone, empty := first.Record, next(t, m).Record
 	require.True(t, tombstone.Tombstone)
 	require.False(t, empty.Tombstone)
 	require.Nil(t, DeadLetter("dl", tombstone, "g", errors.New("x")).Value)
@@ -363,12 +379,12 @@ func TestWaitForTopics_InternalTopicRefused(t *testing.T) {
 }
 
 func TestToKafkaRecord(t *testing.T) {
-	m := kafkaapi.Message{Key: []byte("k"), Value: []byte("v"), Headers: []kafkaapi.Header{{Key: "a", Value: []byte("1")}}}
-	r := ToKafkaRecord(testTopic, m, kgo.RecordHeader{Key: "dedupe-id", Value: []byte("x-0")})
+	r := ToKafkaRecord(testTopic, []byte("k"), []byte("v"), []kafkaapi.Header{{Key: "a", Value: []byte("1")}},
+		kgo.RecordHeader{Key: "dedupe-id", Value: []byte("x")})
 	require.Equal(t, testTopic, r.Topic)
 	require.Equal(t, "k", string(r.Key))
 	require.Equal(t, "v", string(r.Value))
-	require.Equal(t, []kgo.RecordHeader{{Key: "a", Value: []byte("1")}, {Key: "dedupe-id", Value: []byte("x-0")}}, r.Headers)
+	require.Equal(t, []kgo.RecordHeader{{Key: "a", Value: []byte("1")}, {Key: "dedupe-id", Value: []byte("x")}}, r.Headers)
 }
 
 // An attempt asks for every topic in one request, so a broker that never answers costs one wait per

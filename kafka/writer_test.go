@@ -3,7 +3,6 @@ package kafka_test
 import (
 	"context"
 	"fmt"
-	"slices"
 	"testing"
 	"time"
 
@@ -14,52 +13,45 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
-// A write Kafka partly rejects reports each record not written, by index, and every other record
-// is in the topic.
-func TestWriter_PartlyRejected(t *testing.T) {
+// A write Kafka rejects wraps ErrRejected and isn't in the topic. A write Kafka accepts gets the
+// partition and offset Kafka gave it, and is in the topic there.
+func TestWriter_RejectedAndWritten(t *testing.T) {
 	cfg, _ := testenv.Refusing(t, func(p int32) bool { return p == 1 }, kerr.MessageTooLarge)
 	w, err := kafka.NewWriter(cfg)
 	require.NoError(t, err)
 	t.Cleanup(w.Close)
 
 	const n = 30
-	records := make([]*kgo.Record, n)
-	for i := range records {
-		// Keys spread the records over the partitions.
-		records[i] = &kgo.Record{Topic: testenv.Topic, Key: fmt.Appendf(nil, "key-%d", i), Value: fmt.Appendf(nil, "%d", i)}
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	err = w.Write(ctx, records...)
-	require.ErrorIs(t, err, kafka.ErrRejected)
-	var we *kafka.WriteError
-	require.ErrorAs(t, err, &we)
-	require.Equal(t, n, we.Records)
-	require.NotEmpty(t, we.Failures)
-	require.Less(t, len(we.Failures), n, "only partition 1 refuses")
-
-	failed := map[int]bool{}
-	for i, f := range we.Failures {
-		require.True(t, f.Rejected)
-		require.ErrorIs(t, f.Err, kerr.MessageTooLarge)
-		require.Equal(t, int32(1), records[f.Index].Partition, "message %d", f.Index)
-		if i > 0 {
-			require.Greater(t, f.Index, we.Failures[i-1].Index, "in order")
-		}
-		failed[f.Index] = true
-	}
-	// Every record not listed was written.
-	var want []string
+	written := map[string]*kgo.Record{}
+	rejected := 0
 	for i := range n {
-		if !failed[i] {
-			want = append(want, fmt.Sprint(i))
+		// Keys spread the records over the partitions.
+		rec := &kgo.Record{Topic: testenv.Topic, Key: fmt.Appendf(nil, "key-%d", i), Value: fmt.Appendf(nil, "%d", i)}
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		err := w.Write(ctx, rec)
+		cancel()
+		if err != nil {
+			require.ErrorIs(t, err, kafka.ErrRejected, "message %d", i)
+			require.ErrorIs(t, err, kerr.MessageTooLarge)
+			require.False(t, kafka.RetrySoon(err))
+			require.Equal(t, int32(1), rec.Partition, "only partition 1 refuses")
+			rejected++
+			continue
 		}
+		require.NotEqual(t, int32(1), rec.Partition, "partition 1 refuses every write")
+		written[string(rec.Value)] = rec
 	}
-	require.ElementsMatch(t, want, consumeValues(t, cfg, len(want)))
-	require.Contains(t, err.Error(), fmt.Sprintf("%d of %d messages weren't written (message %d: MESSAGE_TOO_LARGE", len(we.Failures), n, we.Failures[0].Index))
-	require.Contains(t, err.Error(), "the others were written")
-	if len(we.Failures) > 3 {
-		require.Contains(t, err.Error(), fmt.Sprintf("and %d more", len(we.Failures)-3))
+	require.Positive(t, rejected)
+	require.NotEmpty(t, written)
+
+	// Every record written is in the topic, at the partition and offset its write was given.
+	got := consume(t, cfg, len(written))
+	require.Len(t, got, len(written), "no rejected record is in the topic")
+	for _, r := range got {
+		want, ok := written[string(r.Value)]
+		require.True(t, ok, "message %s was rejected but is in the topic", r.Value)
+		require.Equal(t, want.Partition, r.Partition, "message %s", r.Value)
+		require.Equal(t, want.Offset, r.Offset, "message %s", r.Value)
 	}
 }
 
@@ -70,15 +62,14 @@ func TestWriter_RetryableIsNotRejected(t *testing.T) {
 	t.Cleanup(w.Close)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	err = w.Write(ctx, &kgo.Record{Topic: "t", Value: []byte("a")}, &kgo.Record{Topic: "t", Value: []byte("b")})
+	err = w.Write(ctx, &kgo.Record{Topic: "t", Value: []byte("a")})
+	require.Error(t, err)
 	require.NotErrorIs(t, err, kafka.ErrRejected)
-	var we *kafka.WriteError
-	require.ErrorAs(t, err, &we)
-	require.Equal(t, []int{0, 1}, indexes(we))
+	require.False(t, kafka.RetrySoon(err))
 }
 
 // Errors kgo marks not retriable but a later attempt can get past, such as a broker's
-// UNKNOWN_SERVER_ERROR, aren't Rejected, so the caller's server retries the write.
+// UNKNOWN_SERVER_ERROR, aren't Rejected but RetrySoon, so the write is tried again.
 func TestWriter_UnknownServerErrorIsNotRejected(t *testing.T) {
 	cfg, refused := testenv.Refusing(t, func(int32) bool { return true }, kerr.UnknownServerError)
 	w, err := kafka.NewWriter(cfg)
@@ -88,24 +79,23 @@ func TestWriter_UnknownServerErrorIsNotRejected(t *testing.T) {
 	defer cancel()
 	err = w.Write(ctx, &kgo.Record{Topic: testenv.Topic, Value: []byte("a")})
 	require.NotErrorIs(t, err, kafka.ErrRejected)
-	var we *kafka.WriteError
-	require.ErrorAs(t, err, &we)
-	require.Equal(t, []int{0}, indexes(we))
-	require.ErrorIs(t, we.Failures[0].Err, kerr.UnknownServerError, "Kafka refused it")
-	require.False(t, we.Failures[0].Rejected)
+	require.ErrorIs(t, err, kerr.UnknownServerError, "Kafka refused it")
+	require.True(t, kafka.RetrySoon(err))
 	require.Positive(t, refused())
 }
 
-func indexes(we *kafka.WriteError) []int {
-	var out []int
-	for _, f := range we.Failures {
-		out = append(out, f.Index)
+func TestRetrySoon(t *testing.T) {
+	for _, err := range []error{kerr.UnknownServerError, kerr.OutOfOrderSequenceNumber, kerr.DuplicateSequenceNumber,
+		kerr.InvalidProducerEpoch, fmt.Errorf("wrapped: %w", kerr.UnknownServerError)} {
+		require.True(t, kafka.RetrySoon(err), err.Error())
 	}
-	return slices.Clip(out)
+	for _, err := range []error{kerr.MessageTooLarge, kerr.NotLeaderForPartition, context.DeadlineExceeded, nil} {
+		require.False(t, kafka.RetrySoon(err), "%v", err)
+	}
 }
 
-// consumeValues reads n values from cfg's topic, from every partition, without a consumer group.
-func consumeValues(t *testing.T, cfg kafka.Config, n int) []string {
+// consume reads n records from cfg's topic, from every partition, without a consumer group.
+func consume(t *testing.T, cfg kafka.Config, n int) []*kgo.Record {
 	t.Helper()
 	cl, err := kgo.NewClient(kgo.SeedBrokers(cfg.Brokers...), kgo.ConsumeTopics(testenv.Topic),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()))
@@ -113,13 +103,11 @@ func consumeValues(t *testing.T, cfg kafka.Config, n int) []string {
 	defer cl.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	var out []string
+	var out []*kgo.Record
 	for len(out) < n {
 		f := cl.PollFetches(ctx)
 		require.NoError(t, ctx.Err(), "read %d of %d", len(out), n)
-		for _, r := range f.Records() {
-			out = append(out, string(r.Value))
-		}
+		out = append(out, f.Records()...)
 	}
 	return out
 }

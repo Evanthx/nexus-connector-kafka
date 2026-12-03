@@ -37,7 +37,7 @@ func newService(w *topicWriter) *nexus.Service {
 				}
 				return kafkaapi.WriteOutput{}, handlerError(err)
 			}
-			temporalnexus.GetLogger(ctx).Info("Wrote messages", "count", out.Written)
+			temporalnexus.GetLogger(ctx).Info("Wrote message", "topic", in.Topic, "partition", out.Partition, "offset", out.Offset)
 			return out, nil
 		})
 	svc := nexus.NewService(kafkaapi.KafkaService.ServiceName)

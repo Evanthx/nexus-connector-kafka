@@ -80,17 +80,11 @@ A failure that retrying can't fix ends the operation at once, with Kafka's messa
 
 | Type | Cause | Fix |
 |---|---|---|
-| `Rejected` | Kafka refused some or all of a write's messages for good, such as a message over the broker's size limit, or `TOPIC_AUTHORIZATION_FAILED`; or the write named a topic the Outbound Connector doesn't allow (`topic "x" isn't one this Outbound Connector writes to`; nothing was written, and every message is listed). | Fix the listed messages, the Kafka login's permissions on the topic, or the topic name (or add it to `KAFKA_TOPICS` and restart), and resend only those. |
-| `PartlyWritten` | Some messages were written and the rest failed for a reason that may pass, such as a partition without enough in-sync replicas. The write isn't retried as a whole, which would write the others twice. | Resend only the listed messages. |
-
-Both list, in their details (`WriteFailures`), every message not written, by index, with Kafka's
-reason; every message not listed was written. Kafka accepts or refuses each partition's share of a
-batch as a whole, so a listed message may have nothing wrong with it: it shared a partition with
-one that did.
+| `Rejected` | Kafka refused the message for good, such as a message over the broker's size limit, or `TOPIC_AUTHORIZATION_FAILED`; or the write named a topic the Outbound Connector doesn't allow (`topic "x" isn't one this Outbound Connector writes to`). Nothing was written. It has no details. | Fix the message, the Kafka login's permissions on the topic, or the topic name (or add it to `KAFKA_TOPICS` and restart), and resend it. |
 
 A broker's `UNKNOWN_SERVER_ERROR`, and the idempotent producer's sequence and epoch errors, which
 kgo marks final, are tried again within the same attempt, at once and then halfway to its
-deadline, before they count as `Rejected`. A write that wrote nothing and failed only for reasons
+deadline, before they count as `Rejected`. A write that failed for a reason
 that may pass (Kafka unreachable, slow, or not acknowledging, or a listed topic deleted after
 startup) is retried by the caller's
 Temporal server, with its own backoff, until the caller's Nexus operation times out.
@@ -121,7 +115,7 @@ again where the route's `startFrom` says.
 
 ## When an Inbound Connector operation fails
 
-A batch is committed once Temporal accepts its operation. Find operations that ended
+A message is committed once Temporal accepts its operation. Find operations that ended
 unsuccessfully:
 
 ```bash
@@ -129,17 +123,17 @@ temporal nexus operation list --namespace connectors \
   --query 'ExecutionStatus IN ("Failed", "TimedOut", "Canceled", "Terminated")'
 ```
 
-Each ID names the partition and offsets, so you know which messages it held.
+Each ID names the partition and offset, so you know which message it held.
 
-The Inbound Connector never starts a failed operation again: its messages were delivered, and the
+The Inbound Connector never starts a failed operation again: its message was delivered, and the
 failure is handled in Temporal, in the receiver's namespace. Moving the consumer group's offset back
-doesn't run them again either: a redelivered batch with the same ID counts as delivered.
+doesn't run it again either: a message read again gets the same ID, which counts as delivered.
 
 - **An activity in the receiver's workflow keeps failing** (the workflow is still running): fix and
   deploy the receiver's worker. The activity's next retry runs the new code. Nothing else to do.
 - **The receiver's workflow failed**: fix and deploy the worker, then reset the workflow. In the
   Temporal UI, open the receiver's namespace, filter the workflows by status Failed, open one, and
-  choose **Reset** at the first workflow task; it runs again from its input, the messages. For many
+  choose **Reset** at the first workflow task; it runs again from its input, the message. For many
   at once:
 
   ```bash
@@ -167,23 +161,13 @@ restart.
 
 If a route's `maxMessagesPerMinute` is set and messages arrive faster than that, the route sends
 at the limit and the rest wait in Kafka: the consumer group's lag grows, and the
-log shows batches delivered steadily with no errors. That is the limit working. Raise it, or run
+log shows no errors. That is the limit working. Raise it, or run
 more Inbound Connectors with the same routes (up to one per partition; the limit is per route and
 per process). The startup report's `maxMessagesPerMinute` line for the route shows the limit in use.
 
-## A partition stopped moving with `"ordering": "partition"`
-
-In ordered mode, a partition waits for its operation to complete. The status line says `Still
-delivering a batch` with how long: the receiver's operation is still running, such as a workflow
-whose activity keeps retrying. A failed operation doesn't stop the partition: it is logged as an
-`ERROR` and the partition moves on. Fix the receiver, or, to skip that batch, cancel or terminate
-its operation (its ID is in the status line): the partition then moves on, and its messages are
-handled in Temporal like any failed operation. `The operation didn't start, or Temporal couldn't be
-reached while waiting for it; retrying` warnings mean the Inbound Connector can't reach Temporal.
-
-```bash
-temporal nexus operation terminate --namespace connectors --operation-id <operation ID> --reason "skip batch"
-```
+With no limit, a route still reads one message at a time and starts roughly one operation per round
+trip to Temporal, per process. A topic busier than that falls behind: run more Inbound Connectors
+with the same routes, up to one per partition.
 
 ## Known limitations
 

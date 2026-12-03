@@ -80,12 +80,8 @@ func routeSection(i int, r setup.Route) report.Section {
 		"startFrom":            string(r.StartFrom),
 		"deadLetterTopic":      deadLetters,
 		"deleteDeadLetters":    strconv.FormatBool(r.DeleteDeadLetters),
-		"batchSize":            strconv.Itoa(r.BatchSize),
-		"batchTimeLimit":       report.Duration(r.BatchTimeLimit),
 		"operationTimeout":     report.Duration(r.OperationTimeout),
-		"maxInputBytes":        strconv.Itoa(r.MaxInputBytes),
 		"maxMessagesPerMinute": rateMeaning(r),
-		"ordering":             orderingMeaning(r),
 	}
 	s := report.Section{Title: fmt.Sprintf("Route %d: %s", i, r.Topic)}
 	for _, f := range setup.RouteFields {
@@ -104,15 +100,6 @@ func routeSection(i int, r setup.Route) report.Section {
 
 // routeBehavior is what the Inbound Connector will do for r, for the report.
 func routeBehavior(r setup.Route) []string {
-	batching := "delivering as soon as Kafka has any"
-	if r.BatchTimeLimit > 0 {
-		batching = fmt.Sprintf("waiting up to %s for a batch to fill", r.BatchTimeLimit)
-	}
-	duplicates := "Batches hold one message, so a message is never delivered to two operations."
-	if r.BatchSize > 1 {
-		duplicates = "After a crash or a rebalance, a message can be delivered twice, in two operations; " +
-			"set batchSize to 1 to rule that out."
-	}
 	undeliverable := fmt.Sprintf("Send messages that can't be delivered to the topic %q.", r.DeadLetterTopic)
 	if r.DeleteDeadLetters {
 		undeliverable = "Delete messages that can't be delivered: log each one and skip it, so it is never delivered."
@@ -120,12 +107,11 @@ func routeBehavior(r setup.Route) []string {
 	lines := []string{
 		fmt.Sprintf("Join the consumer group %q and read the topic %q.", r.Group, r.Topic),
 		"A partition the consumer group has no committed offset for " + r.StartFrom.Meaning() + ".",
-		fmt.Sprintf("Read batches of up to %d messages, %s.", r.BatchSize, batching),
-		fmt.Sprintf("For each batch, start one standalone Nexus operation per partition, %s/%s through the endpoint %q, "+
-			"each allowed %s to complete. Nothing comes back: results aren't collected.", r.Service, r.Operation, r.Endpoint, r.OperationTimeout),
-		orderingBehavior(r),
+		fmt.Sprintf("Read one message at a time and start one standalone Nexus operation for it, %s/%s through the endpoint %q, "+
+			"allowed %s to complete, then commit it. Nothing comes back: results aren't collected.", r.Service, r.Operation, r.Endpoint, r.OperationTimeout),
+		"Start each message's operation without waiting for it to complete: a later message can be processed before an earlier one, even from the same partition.",
 		rateBehavior(r),
-		duplicates,
+		"A message read again after a crash or a rebalance gets the same operation ID, so it is never delivered to two operations.",
 		undeliverable,
 	}
 	for i, l := range lines {
@@ -148,23 +134,4 @@ func rateBehavior(r setup.Route) string {
 		return "Send messages as fast as Kafka has them: maxMessagesPerMinute isn't set."
 	}
 	return fmt.Sprintf("Send at most %d messages a minute from this process, spread evenly; messages waiting their turn stay in Kafka.", r.MaxMessagesPerMinute)
-}
-
-// orderingMeaning is ordering for the report.
-func orderingMeaning(r setup.Route) string {
-	if r.Ordered {
-		return "partition"
-	}
-	return "none"
-}
-
-// orderingBehavior says whether batches wait for each other, for the report.
-func orderingBehavior(r setup.Route) string {
-	if r.Ordered {
-		return "Process each partition in order (ordering partition): wait for each operation to complete before " +
-			"starting the next for its partition, and commit only then. At most one operation per partition runs at once. " +
-			"A failed operation isn't started again or dead-lettered: it is logged, and the partition carries on."
-	}
-	return "Start each batch's operation without waiting for the one before (ordering none): a later batch can " +
-		"be processed before an earlier one, even from the same partition."
 }

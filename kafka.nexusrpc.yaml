@@ -9,7 +9,7 @@ services:
     operations:
       write:
         fqn: write
-        description: "Write messages to a topic the Outbound Connector allows."
+        description: "Write one message to a topic the Outbound Connector allows."
         input:
           $ref: "#/$defs/WriteInput"
         output:
@@ -22,9 +22,9 @@ services:
     operations:
       receive:
         fqn: receive
-        description: "Receive a batch of messages from one partition of the topic."
+        description: "Receive one message from the topic."
         input:
-          $ref: "#/$defs/ReceiveInput"
+          $ref: "#/$defs/Record"
         output:
           $ref: "#/$defs/ReceiveOutput"
 
@@ -74,27 +74,16 @@ $defs:
 
   WriteInput:
     type: object
+    description: "One message to write."
     properties:
       topic:
         type: string
         minLength: 1
         description: "The topic to write to. It must be one the Outbound Connector allows (KAFKA_TOPICS)"
-      messages:
-        type: array
-        minItems: 1
-        maxItems: 10000
-        items:
-          $ref: "#/$defs/Message"
-    required: [topic, messages]
-    additionalProperties: false
-
-  Message:
-    type: object
-    description: "A message to write."
-    properties:
       key:
         type: string
         contentEncoding: base64
+        description: "Message key; leave it out for none"
       value:
         type: string
         contentEncoding: base64
@@ -102,53 +91,18 @@ $defs:
         type: array
         items:
           $ref: "#/$defs/Header"
-    required: [value]
+    required: [topic, value]
     additionalProperties: false
 
   WriteOutput:
     type: object
+    description: "Where Kafka wrote the message."
     properties:
-      written:
+      partition:
         type: integer
-    required: [written]
-    additionalProperties: false
-
-  WriteFailures:
-    type: object
-    description: "The details of a Rejected or PartlyWritten error from write: every message that wasn't written, with why. Every message not listed was written."
-    properties:
-      failures:
-        type: array
-        minItems: 1
-        items:
-          $ref: "#/$defs/WriteFailure"
-    required: [failures]
-    additionalProperties: false
-
-  WriteFailure:
-    type: object
-    description: "A message write didn't write."
-    properties:
-      index:
+      offset:
         type: integer
-        description: "The message's position in the write's messages, from 0"
-        x-java-name: messageIndex # `index` collides with a local in the generated Java; the wire name stays index
-      reason:
-        type: string
-        description: "Kafka's error for the message, such as MESSAGE_TOO_LARGE"
-    required: [index, reason]
-    additionalProperties: false
-
-  ReceiveInput:
-    type: object
-    description: "Messages from one partition, in offset order."
-    properties:
-      records:
-        type: array
-        minItems: 1
-        items:
-          $ref: "#/$defs/Record"
-    required: [records]
+    required: [partition, offset]
     additionalProperties: false
 
   ReceiveOutput:

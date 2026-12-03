@@ -2,8 +2,6 @@ package main
 
 import (
 	"context"
-	"fmt"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -77,20 +75,25 @@ func (h harness) serve(t *testing.T, endpoint, taskQueue string, cfg kafka.Confi
 	t.Cleanup(w.Stop)
 }
 
-// write writes to the customers topic through Endpoint.
-func (h harness) write(t *testing.T, messages ...string) {
+// write writes each message to the customers topic through Endpoint, one write operation each,
+// and returns where each was written.
+func (h harness) write(t *testing.T, messages ...string) []kafkaapi.WriteOutput {
 	t.Helper()
-	h.writeTo(t, testenv.Topic, messages...)
+	return h.writeTo(t, testenv.Topic, messages...)
 }
 
-func (h harness) writeTo(t *testing.T, topic string, messages ...string) {
+func (h harness) writeTo(t *testing.T, topic string, messages ...string) []kafkaapi.WriteOutput {
 	t.Helper()
-	run, err := h.test.ExecuteWorkflow(context.Background(), client.StartWorkflowOptions{TaskQueue: nexuscaller.TaskQueue},
-		nexuscaller.WriterWorkflow, nexuscaller.WriterInput{Endpoint: nexuscaller.Endpoint, Topic: topic, Messages: messages})
-	require.NoError(t, err)
-	var written int64
-	require.NoError(t, run.Get(context.Background(), &written))
-	require.Equal(t, int64(len(messages)), written)
+	var outs []kafkaapi.WriteOutput
+	for _, m := range messages {
+		run, err := h.test.ExecuteWorkflow(context.Background(), client.StartWorkflowOptions{TaskQueue: nexuscaller.TaskQueue},
+			nexuscaller.WriterWorkflow, nexuscaller.WriterInput{Endpoint: nexuscaller.Endpoint, Topic: topic, Message: m})
+		require.NoError(t, err)
+		var out kafkaapi.WriteOutput
+		require.NoError(t, run.Get(context.Background(), &out))
+		outs = append(outs, out)
+	}
+	return outs
 }
 
 // consume reads the first n messages in the customers topic, from every partition, without a
@@ -134,121 +137,46 @@ func requireErrorType(t *testing.T, err error, errType string) {
 }
 
 // A caller in another namespace writes messages through the Outbound Connector, and they reach the
-// topic, each with a dedupe-id from the write's Nexus request ID.
+// topic at the partition and offset each write returned, each with a dedupe-id from its write's
+// Nexus request ID.
 func TestEndToEnd_Write(t *testing.T) {
 	h := start(t)
-	h.write(t, "m0", "m1", "m2")
+	msgs := []string{"m0", "m1", "m2"}
+	outs := h.write(t, msgs...)
+	where := map[string]kafkaapi.WriteOutput{}
+	for i, m := range msgs {
+		where[m] = outs[i]
+	}
 
 	recs := consume(t, h.kafkaCfg, 3)
-	require.ElementsMatch(t, []string{"m0", "m1", "m2"}, values(recs))
+	require.ElementsMatch(t, msgs, values(recs))
+	dedupe := map[string]bool{}
 	for _, rec := range recs {
+		require.Equal(t, kafkaapi.WriteOutput{Partition: int64(rec.Partition), Offset: rec.Offset}, where[string(rec.Value)], string(rec.Value))
 		require.Len(t, rec.Headers, 1)
 		require.Equal(t, DedupeHeader, rec.Headers[0].Key)
-		require.True(t, strings.HasPrefix(string(rec.Headers[0].Value), "kafka-write-"), string(rec.Headers[0].Value))
+		id := string(rec.Headers[0].Value)
+		require.True(t, strings.HasPrefix(id, "kafka-write-"), id)
+		dedupe[id] = true
 	}
+	require.Len(t, dedupe, 3, "each write operation has its own dedupe-id")
 }
 
 // A write Kafka refuses for good, here a topic the Outbound Connector isn't authorized to write,
-// fails the caller's operation at once with Rejected, listing the message: it isn't retried.
+// fails the caller's operation at once with Rejected: it isn't retried.
 func TestEndToEnd_Rejected(t *testing.T) {
 	h := newHarness(t)
 	cfg, refused := testenv.Refusing(t, func(int32) bool { return true }, kerr.TopicAuthorizationFailed)
 	h.serve(t, nexuscaller.Endpoint, testTaskQueue, cfg)
 
-	in := kafkaapi.WriteInput{Topic: testenv.Topic, Messages: []kafkaapi.Message{{Value: []byte("m")}}}
+	in := kafkaapi.WriteInput{Topic: testenv.Topic, Value: []byte("m")}
 	run, err := h.test.ExecuteWorkflow(context.Background(), client.StartWorkflowOptions{TaskQueue: nexuscaller.TaskQueue},
 		writeWithin, nexuscaller.Endpoint, in, time.Minute)
 	require.NoError(t, err)
 	err = run.Get(context.Background(), nil)
 	requireErrorType(t, err, ErrorTypeRejected)
 	require.Contains(t, err.Error(), "TOPIC_AUTHORIZATION_FAILED")
-	require.Equal(t, []int64{0}, failedIndexes(t, err))
 	require.Equal(t, 1, refused(), "a rejected write is sent once, not retried")
-}
-
-// A batch Kafka partly rejects fails with Rejected, whose details list every message not written,
-// by index, with Kafka's reason; every other message is in the topic.
-func TestEndToEnd_PartlyRejected(t *testing.T) {
-	h := newHarness(t)
-	cfg, _ := testenv.Refusing(t, func(p int32) bool { return p == 1 }, kerr.MessageTooLarge)
-	h.serve(t, nexuscaller.Endpoint, testTaskQueue, cfg)
-
-	const n = 30
-	in := kafkaapi.WriteInput{Topic: testenv.Topic}
-	for i := range n {
-		// Keys spread the messages over the partitions.
-		in.Messages = append(in.Messages, kafkaapi.Message{Key: fmt.Appendf(nil, "key-%d", i), Value: fmt.Appendf(nil, "%d", i)})
-	}
-	run, err := h.test.ExecuteWorkflow(context.Background(), client.StartWorkflowOptions{TaskQueue: nexuscaller.TaskQueue},
-		writeWithin, nexuscaller.Endpoint, in, time.Minute)
-	require.NoError(t, err)
-	err = run.Get(context.Background(), nil)
-	requireErrorType(t, err, ErrorTypeRejected)
-
-	failed := failedIndexes(t, err)
-	require.NotEmpty(t, failed)
-	require.Less(t, len(failed), n, "only partition 1 refuses")
-	var want []string
-	for i := range n {
-		if !slices.Contains(failed, int64(i)) {
-			want = append(want, fmt.Sprint(i))
-		}
-	}
-	recs := consume(t, cfg, len(want))
-	require.ElementsMatch(t, want, values(recs), "every message not listed was written")
-	for _, r := range recs {
-		require.NotEqual(t, int32(1), r.Partition)
-	}
-}
-
-// A batch whose messages partly fail with an error retrying could fix, here one partition without
-// enough in-sync replicas until the attempt runs out, isn't retried as a whole, which would write
-// the others again: the caller gets PartlyWritten at once, listing the messages not written, and
-// every other message is in the topic exactly once.
-func TestEndToEnd_PartlyWritten(t *testing.T) {
-	h := newHarness(t)
-	cfg, refused := testenv.Refusing(t, func(p int32) bool { return p == 1 }, kerr.NotEnoughReplicas)
-	h.serve(t, nexuscaller.Endpoint, testTaskQueue, cfg)
-
-	const n = 30
-	in := kafkaapi.WriteInput{Topic: testenv.Topic}
-	for i := range n {
-		in.Messages = append(in.Messages, kafkaapi.Message{Key: fmt.Appendf(nil, "key-%d", i), Value: fmt.Appendf(nil, "%d", i)})
-	}
-	run, err := h.test.ExecuteWorkflow(context.Background(), client.StartWorkflowOptions{TaskQueue: nexuscaller.TaskQueue},
-		writeWithin, nexuscaller.Endpoint, in, 2*time.Minute)
-	require.NoError(t, err)
-	err = run.Get(context.Background(), nil)
-	requireErrorType(t, err, ErrorTypePartlyWritten)
-	failed := failedIndexes(t, err)
-	require.NotEmpty(t, failed)
-	require.Less(t, len(failed), n)
-	require.Positive(t, refused())
-
-	var want []string
-	for i := range n {
-		if !slices.Contains(failed, int64(i)) {
-			want = append(want, fmt.Sprint(i))
-		}
-	}
-	recs := consume(t, cfg, len(want))
-	require.ElementsMatch(t, want, values(recs), "every message not listed was written, once")
-}
-
-// failedIndexes is the indexes in a Rejected error's details, after checking each has Kafka's
-// reason.
-func failedIndexes(t *testing.T, err error) []int64 {
-	t.Helper()
-	var appErr *temporal.ApplicationError
-	require.ErrorAs(t, err, &appErr)
-	var details kafkaapi.WriteFailures
-	require.NoError(t, appErr.Details(&details))
-	var out []int64
-	for _, f := range details.Failures {
-		require.NotEmpty(t, f.Reason, "message %d", f.Index)
-		out = append(out, f.Index)
-	}
-	return out
 }
 
 // A write that keeps failing with an error retrying could fix, here brokers that don't answer, is
@@ -260,7 +188,7 @@ func TestEndToEnd_RetriedUntilCallerTimeout(t *testing.T) {
 	unreachable.Brokers = []string{"127.0.0.1:1"} // nothing listens on port 1
 	h.serve(t, nexuscaller.Endpoint, testTaskQueue, unreachable)
 
-	in := kafkaapi.WriteInput{Topic: testenv.Topic, Messages: []kafkaapi.Message{{Value: []byte("m")}}}
+	in := kafkaapi.WriteInput{Topic: testenv.Topic, Value: []byte("m")}
 	run, err := h.test.ExecuteWorkflow(context.Background(), client.StartWorkflowOptions{TaskQueue: nexuscaller.TaskQueue},
 		writeWithin, nexuscaller.Endpoint, in, 25*time.Second)
 	require.NoError(t, err)
@@ -293,11 +221,11 @@ func TestEndToEnd_TwoTopics(t *testing.T) {
 }
 
 // A write to a topic the Outbound Connector doesn't allow, even one that exists in Kafka, fails at
-// once with Rejected, listing every message, and writes nothing. The error never lists the topics
+// once with Rejected and writes nothing. The error never lists the topics
 // it does allow.
 func TestEndToEnd_TopicNotAllowed(t *testing.T) {
 	h := start(t)
-	in := kafkaapi.WriteInput{Topic: testenv.DeadLetterTopic, Messages: []kafkaapi.Message{{Value: []byte("a")}, {Value: []byte("b")}}}
+	in := kafkaapi.WriteInput{Topic: testenv.DeadLetterTopic, Value: []byte("a")}
 	run, err := h.test.ExecuteWorkflow(context.Background(), client.StartWorkflowOptions{TaskQueue: nexuscaller.TaskQueue},
 		writeWithin, nexuscaller.Endpoint, in, time.Minute)
 	require.NoError(t, err)
@@ -305,7 +233,6 @@ func TestEndToEnd_TopicNotAllowed(t *testing.T) {
 	requireErrorType(t, err, ErrorTypeRejected)
 	require.Contains(t, err.Error(), `topic "customers-dead-letters" isn't one this Outbound Connector writes to`)
 	require.NotContains(t, err.Error(), testenv.OrdersTopic, "the allowed topics aren't shown")
-	require.Equal(t, []int64{0, 1}, failedIndexes(t, err))
 
 	cl, err := kgo.NewClient(kgo.SeedBrokers(h.kafkaCfg.Brokers...))
 	require.NoError(t, err)
@@ -349,11 +276,11 @@ func TestEndToEnd_EncryptedWrite(t *testing.T) {
 	t.Cleanup(cw.Stop)
 
 	run, err := caller.ExecuteWorkflow(context.Background(), client.StartWorkflowOptions{TaskQueue: callerQueue},
-		nexuscaller.WriterWorkflow, nexuscaller.WriterInput{Endpoint: endpoint, Topic: testenv.Topic, Messages: []string{"secret-1"}})
+		nexuscaller.WriterWorkflow, nexuscaller.WriterInput{Endpoint: endpoint, Topic: testenv.Topic, Message: "secret-1"})
 	require.NoError(t, err)
-	var written int64
-	require.NoError(t, run.Get(context.Background(), &written))
-	require.Equal(t, int64(1), written)
+	var out kafkaapi.WriteOutput
+	require.NoError(t, run.Get(context.Background(), &out))
+	require.Equal(t, kafkaapi.WriteOutput{Partition: out.Partition, Offset: 0}, out, "the first message in its partition")
 	require.Equal(t, []string{"secret-1"}, values(consume(t, kafkaCfg, 1)))
 
 	// In Temporal, the Nexus operation's input is ciphertext.

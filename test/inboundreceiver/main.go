@@ -1,7 +1,7 @@
 // Command inboundreceiver receives the Inbound Connector's messages. For testing only.
 //
 // It serves the KafkaMessageReceiver Nexus service. Each receive starts ReceiveWorkflow, which
-// logs the batch's messages. It connects with the standard TEMPORAL_* variables and the temporal CLI's
+// logs the message. It connects with the standard TEMPORAL_* variables and the temporal CLI's
 // profile file; the namespace defaults to kafka-test. With DEMO_ENCRYPTION_KEY set, it decrypts what
 // the Inbound Connector sent through the demo codec server (the block marked ENCRYPTION in main).
 package main
@@ -27,35 +27,26 @@ const (
 	taskQueue = "kafka-receiver"
 )
 
-// ReceiveWorkflow is the Temporal workflow that each receive starts, one per batch. It is durable:
-// it can run a series of activities, child workflows, or timers to process the batch, and the
-// Nexus operation completes when it does. Here it stands in for that work and only logs each
-// message; a real receiver would call its activities and register them on the worker in main.
+// ReceiveWorkflow is the Temporal workflow that each receive starts, one per message. It is
+// durable: it can run a series of activities, child workflows, or timers to process the message,
+// and the Nexus operation completes when it does. Here it stands in for that work and only logs
+// the message; a real receiver would call its activities and register them on the worker in main.
 //
-// It gets the whole batch, so it can process it either way:
-//   - run one activity on the whole batch: one Action per batch, but a message that fails
-//     retries the whole batch; or
-//   - walk the batch and run an activity per message, in parallel or in order: each message
-//     retries on its own, but costs an Action.
-//
-// It doesn't loop. Each run handles one batch and returns. The loop is in the Inbound Connector,
-// which starts a new receive operation, and so a new ReceiveWorkflow, for every batch it reads. The
-// worker in main keeps running and takes each one from the task queue.
-func ReceiveWorkflow(ctx workflow.Context, input kafkaapi.ReceiveInput) (kafkaapi.ReceiveOutput, error) {
-	for _, rec := range input.Records {
-		workflow.GetLogger(ctx).Info("Received message",
-			"topic", rec.Topic, "partition", rec.Partition, "offset", rec.Offset, "value", string(rec.Value))
-	}
+// It doesn't loop. Each run handles one message and returns. The loop is in the Inbound Connector,
+// which starts a new receive operation, and so a new ReceiveWorkflow, for every message it reads.
+// The worker in main keeps running and takes each one from the task queue.
+func ReceiveWorkflow(ctx workflow.Context, rec kafkaapi.Record) (kafkaapi.ReceiveOutput, error) {
+	workflow.GetLogger(ctx).Info("Received message",
+		"topic", rec.Topic, "partition", rec.Partition, "offset", rec.Offset, "value", string(rec.Value))
 	return kafkaapi.ReceiveOutput{}, nil
 }
 
-// receiveOperation starts ReceiveWorkflow for each batch. The workflow ID names the batch's
-// partition and offsets.
-func receiveOperation() nexus.Operation[kafkaapi.ReceiveInput, kafkaapi.ReceiveOutput] {
+// receiveOperation starts ReceiveWorkflow for each message. The workflow ID names the message's
+// topic, partition and offset.
+func receiveOperation() nexus.Operation[kafkaapi.Record, kafkaapi.ReceiveOutput] {
 	return temporalnexus.NewWorkflowRunOperation(kafkaapi.KafkaMessageReceiver.Receive.Name(), ReceiveWorkflow,
-		func(_ context.Context, input kafkaapi.ReceiveInput, _ nexus.StartOperationOptions) (client.StartWorkflowOptions, error) {
-			first, last := input.Records[0], input.Records[len(input.Records)-1]
-			return client.StartWorkflowOptions{ID: fmt.Sprintf("kafka-batch-%s-%d-%d-%d", first.Topic, first.Partition, first.Offset, last.Offset)}, nil
+		func(_ context.Context, rec kafkaapi.Record, _ nexus.StartOperationOptions) (client.StartWorkflowOptions, error) {
+			return client.StartWorkflowOptions{ID: fmt.Sprintf("kafka-message-%s-%d-%d", rec.Topic, rec.Partition, rec.Offset)}, nil
 		})
 }
 
@@ -93,7 +84,7 @@ func main() {
 	w.RegisterNexusService(svc)
 	w.RegisterWorkflow(ReceiveWorkflow)
 	log.Printf("Receiving on namespace %q, task queue %q", opts.Namespace, taskQueue)
-	// Run polls the task queue until interrupted: each batch the Inbound Connector delivers arrives
+	// Run polls the task queue until interrupted: each message the Inbound Connector delivers arrives
 	// as a receive operation, which starts a ReceiveWorkflow on this worker.
 	if err := w.Run(worker.InterruptCh()); err != nil {
 		log.Fatalf("Worker stopped: %v", err)

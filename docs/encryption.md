@@ -67,7 +67,7 @@ WARN Can't use the payload codec yet; retrying in 5s. Check the codec server is 
 An endpoint that isn't an `http` or `https` URL stops the program at once. A codec server that
 returns the test payload unchanged is a warning: payloads would reach Temporal unencrypted.
 
-Each call is an HTTP round trip: for the Inbound Connector, one per batch; for the Outbound
+Each call is an HTTP round trip: for the Inbound Connector, one per message; for the Outbound
 Connector, a few per `write`. Run the codec server close to the programs.
 
 ### With a codec compiled in
@@ -91,7 +91,7 @@ codec server's encoding runs first, then the compiled-in codecs.
 
 | | Encrypted | Not encrypted |
 |---|---|---|
-| **Inbound Connector** | The batch of messages (the operation's input). The operation's summary (topic, partition, offsets). Errors, as below. | The operation ID (`kafka-<hash>-<partition>-<first>-<last>`: no message content). The endpoint, service and operation names. |
+| **Inbound Connector** | The message (the operation's input). The operation's summary (topic, partition, offset). Errors, as below. | The operation ID (`kafka-<hash>-<partition>-<offset>`: no message content). The endpoint, service and operation names. |
 | **Outbound Connector** | Each `write`'s input and result. Errors it returns: their details, messages and stack traces. | Each error's type. |
 | **Kafka** | | Messages: the Outbound Connector writes what the caller passed, decrypted, and the Inbound Connector delivers what is in the topic. To keep Kafka encrypted too, encrypt message values yourself before `write`. Dead letters are the original Kafka messages. |
 
@@ -103,8 +103,6 @@ converter to read the messages: `temporal.NewDefaultFailureConverter` with your 
 `EncodeCommonAttributes: true`; the demo's ENCRYPTION blocks set it. Without it, a worker sees `Encoded failure` and no error is
 raised. The Temporal UI shows the messages through the codec server; without it, `Encoded failure`.
 A worker that encrypts errors reads unencrypted ones as they are, so the two can be mixed.
-In ordered mode (a route with `"ordering": "partition"`), your receiver's errors are encrypted only if its own
-failure converter encrypts them, as the demo receiver's does.
 
 ## Try it in the demo
 

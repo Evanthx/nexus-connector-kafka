@@ -9,10 +9,11 @@ fields, and a bad request fails in your code, with the field named, before it is
 The Kafka connector's operations are defined in one file,
 [`kafka.nexusrpc.yaml`](../kafka.nexusrpc.yaml), its *contract*. It names two services:
 
-- **`KafkaService`**, served by the Outbound Connector: `write`, which names the topic to write to
-  (`WriteInput.topic`, required; one the Outbound Connector allows).
-- **`KafkaMessageReceiver`**, which the Inbound Connector calls: `receive`, one call per partition
-  batch. Implement this service to receive a route's messages.
+- **`KafkaService`**, served by the Outbound Connector: `write`, which writes one message to the
+  topic it names (`WriteInput.topic`, required; one the Outbound Connector allows) and returns its
+  `partition` and `offset`.
+- **`KafkaMessageReceiver`**, which the Inbound Connector calls: `receive`, one call per message,
+  whose input is the message's `Record`. Implement this service to receive a route's messages.
 
 The contract also defines every input and output type as JSON Schema. It is the source of truth for
 what a request may contain; the Outbound Connector rejects anything it doesn't allow.
@@ -74,3 +75,8 @@ rejected with a `BAD_REQUEST` handler error.
 
 Regenerate your client from the new `kafka.nexusrpc.yaml`. The service and operation names on the
 wire are pinned in the contract, so a regenerated client keeps reaching the same operations.
+
+The inputs changed when each operation went to one message: `write` takes `topic`, `key`, `value`
+and `headers` directly (no `messages` list) and returns `partition` and `offset`, and `receive`
+takes one `Record` (no `records` list). Callers of `write` and services implementing `receive`
+built against the older contract must regenerate and update their code.

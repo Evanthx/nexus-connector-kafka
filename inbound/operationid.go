@@ -11,11 +11,11 @@ import (
 	"github.com/temporalio/nexus-connector-kafka/kafka"
 )
 
-// This file is the operation IDs: the same batch from the same source always gets the same ID, so
-// a redelivered batch joins the operation already started rather than starting another.
+// This file is the operation IDs: the same message from the same source always gets the same ID,
+// so a redelivered message joins the operation already started rather than starting another.
 
-// source is the source key for this batch's operation IDs (see sourceKey). It asks Kafka for the
-// topic's identity for every batch, retrying until it answers or ctx ends, so a topic deleted and
+// source is the source key for this message's operation ID (see sourceKey). It asks Kafka for the
+// topic's identity for every message, retrying until it answers or ctx ends, so a topic deleted and
 // created again while the Inbound Connector runs gets new IDs: the new topic's offsets mean
 // different messages.
 func (r *reader) source(ctx context.Context) (string, error) {
@@ -41,11 +41,9 @@ func sourceKey(id kafka.TopicIdentity, topic, group string) string {
 	return hex.EncodeToString(sum[:16])
 }
 
-// operationID identifies the operation for consecutive records of one partition: their source
-// (see sourceKey), partition, and first and last offsets. Records delivered again in the same
-// batch get the same ID, so they match the operation already started. A batch delivered again can
-// end at a different offset, though, and then gets a new ID: see "Duplicates are possible" in docs/how-it-works.md.
-func operationID(source string, recs []kafkaapi.Record) string {
-	first, last := recs[0], recs[len(recs)-1]
-	return fmt.Sprintf("kafka-%s-%d-%d-%d", source, first.Partition, first.Offset, last.Offset)
+// operationID identifies the operation for rec: its source (see sourceKey), partition and offset.
+// A message delivered again gets the same ID, so it matches the operation already started and is
+// never delivered to two operations.
+func operationID(source string, rec kafkaapi.Record) string {
+	return fmt.Sprintf("kafka-%s-%d-%d", source, rec.Partition, rec.Offset)
 }

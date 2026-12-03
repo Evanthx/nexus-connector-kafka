@@ -29,11 +29,11 @@ func toRecord(r *kgo.Record) kafkaapi.Record {
 	return rec
 }
 
-// ToKafkaRecord converts a message to write into a Kafka record for topic, with extra headers
-// after the message's own.
-func ToKafkaRecord(topic string, m kafkaapi.Message, extra ...kgo.RecordHeader) *kgo.Record {
-	r := &kgo.Record{Topic: topic, Key: m.Key, Value: m.Value}
-	for _, h := range m.Headers {
+// ToKafkaRecord is a Kafka record for topic with key, value and headers, with extra headers after
+// those.
+func ToKafkaRecord(topic string, key, value []byte, headers []kafkaapi.Header, extra ...kgo.RecordHeader) *kgo.Record {
+	r := &kgo.Record{Topic: topic, Key: key, Value: value}
+	for _, h := range headers {
 		r.Headers = append(r.Headers, kgo.RecordHeader{Key: h.Key, Value: h.Value})
 	}
 	r.Headers = append(r.Headers, extra...)

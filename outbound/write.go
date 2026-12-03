@@ -2,9 +2,7 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"slices"
 	"time"
 
 	"github.com/temporalio/nexus-connector-kafka/generated/kafkaapi"
@@ -33,84 +31,52 @@ func newTopicWriter(writer *kafka.Writer, topics []string) *topicWriter {
 // topicNotAllowed is a write to a topic KAFKA_TOPICS doesn't list. Nothing is written. Its message
 // never lists the allowed topics: callers needn't learn them.
 type topicNotAllowed struct {
-	topic    string
-	messages int
+	topic string
 }
 
 func (e *topicNotAllowed) Error() string {
 	return fmt.Sprintf("topic %q isn't one this Outbound Connector writes to", e.topic)
 }
 
-// write writes in.Messages to in.Topic in order, in one attempt (see writeAll), if the topic is
-// allowed. Each gets a dedupe-id header built from requestID, the Nexus request ID, which is the
-// same on every attempt of one operation.
+// write writes in's message to in.Topic, in one attempt (see writeOnce), if the topic is allowed,
+// and returns where Kafka wrote it. The message gets a dedupe-id header, kafka-write-<requestID>,
+// built from the Nexus request ID, which is the same on every attempt of one operation.
 func (w *topicWriter) write(ctx context.Context, requestID string, in kafkaapi.WriteInput) (kafkaapi.WriteOutput, error) {
 	if !w.allowed[in.Topic] {
-		return kafkaapi.WriteOutput{}, &topicNotAllowed{topic: in.Topic, messages: len(in.Messages)}
+		return kafkaapi.WriteOutput{}, &topicNotAllowed{topic: in.Topic}
 	}
-	if err := w.writeAll(ctx, w.records(requestID, in)); err != nil {
+	dedupe := kgo.RecordHeader{Key: DedupeHeader, Value: []byte("kafka-write-" + requestID)}
+	rec := kafka.ToKafkaRecord(in.Topic, in.Key, in.Value, in.Headers, dedupe)
+	if err := w.writeOnce(ctx, rec); err != nil {
 		return kafkaapi.WriteOutput{}, err
 	}
-	return kafkaapi.WriteOutput{Written: int64(len(in.Messages))}, nil
-}
-
-// records are in.Messages as records for in.Topic, the i-th with the dedupe-id
-// kafka-write-<requestID>-<i>.
-func (w *topicWriter) records(requestID string, in kafkaapi.WriteInput) []*kgo.Record {
-	records := make([]*kgo.Record, len(in.Messages))
-	for i, m := range in.Messages {
-		dedupe := kgo.RecordHeader{Key: DedupeHeader, Value: fmt.Appendf(nil, "kafka-write-%s-%d", requestID, i)}
-		records[i] = kafka.ToKafkaRecord(in.Topic, m, dedupe)
-	}
-	return records
+	return kafkaapi.WriteOutput{Partition: int64(rec.Partition), Offset: rec.Offset}, nil
 }
 
 // defaultHalfway is when the third try starts if ctx has no deadline.
 const defaultHalfway = 5 * time.Second
 
-// writeAll writes records, trying again within this attempt the ones that failed with an error
-// kgo marks final but a moment later can get past (kafka.RecordFailure.RetrySoon): once at once,
-// then, if that is before halfway to ctx's deadline, once more at halfway, giving Kafka a few
-// seconds to recover. Only the records that failed are sent again. A RetrySoon failure left after
-// the last try is final (rejected). The error is nil, or a *kafka.WriteError listing every record
-// not written by its index in records.
-func (w *topicWriter) writeAll(ctx context.Context, records []*kgo.Record) error {
+// writeOnce writes rec, trying again within this attempt if it failed with an error kgo marks
+// final but a moment later can get past (kafka.RetrySoon): once at once, then, if that is before
+// halfway to ctx's deadline, once more at halfway, giving Kafka a few seconds to recover. A
+// RetrySoon failure left after the last try is final: the error wraps kafka.ErrRejected.
+func (w *topicWriter) writeOnce(ctx context.Context, rec *kgo.Record) error {
 	start := time.Now()
 	halfway := start.Add(defaultHalfway)
 	if d, ok := ctx.Deadline(); ok {
 		halfway = start.Add(d.Sub(start) / 2)
 	}
-	err := w.writer.Write(ctx, records...)
-	for try := 2; try <= 3; try++ {
-		var we *kafka.WriteError
-		if !errors.As(err, &we) {
-			return err
-		}
-		retry := retrySoon(we)
-		if len(retry) == 0 {
-			break
-		}
+	err := w.writer.Write(ctx, rec)
+	for try := 2; try <= 3 && kafka.RetrySoon(err); try++ {
 		if try == 3 && !waitUntil(ctx, halfway) {
 			break
 		}
-		subset := make([]*kgo.Record, len(retry))
-		for i, idx := range retry {
-			subset[i] = records[idx]
-		}
-		err = merge(we, retry, w.writer.Write(ctx, subset...))
+		err = w.writer.Write(ctx, rec)
 	}
-	return finalize(err)
-}
-
-// retrySoon is the indexes of we's RetrySoon failures.
-func retrySoon(we *kafka.WriteError) []int {
-	var out []int
-	for _, f := range we.Failures {
-		if f.RetrySoon {
-			out = append(out, f.Index)
-		}
+	if kafka.RetrySoon(err) {
+		return fmt.Errorf("%w: %w", kafka.ErrRejected, err)
 	}
-	return out
+	return err
 }
 
 // waitUntil waits until t, if it is still ahead, and reports whether a try may start then: false
@@ -128,41 +94,4 @@ func waitUntil(ctx context.Context, t time.Time) bool {
 	case <-timer.C:
 		return true
 	}
-}
-
-// merge is we with the records at retried, which were sent again, replaced by how that went:
-// retryErr is that write's error, whose indexes are positions in retried.
-func merge(we *kafka.WriteError, retried []int, retryErr error) error {
-	var failures []kafka.RecordFailure
-	for _, f := range we.Failures {
-		if !slices.Contains(retried, f.Index) {
-			failures = append(failures, f)
-		}
-	}
-	var re *kafka.WriteError
-	if errors.As(retryErr, &re) {
-		for _, f := range re.Failures {
-			f.Index = retried[f.Index]
-			failures = append(failures, f)
-		}
-	}
-	if len(failures) == 0 {
-		return nil
-	}
-	slices.SortFunc(failures, func(a, b kafka.RecordFailure) int { return a.Index - b.Index })
-	return &kafka.WriteError{Failures: failures, Records: we.Records}
-}
-
-// finalize makes any RetrySoon failure left in err final: there is no try left.
-func finalize(err error) error {
-	var we *kafka.WriteError
-	if !errors.As(err, &we) {
-		return err
-	}
-	for i := range we.Failures {
-		if we.Failures[i].RetrySoon {
-			we.Failures[i].RetrySoon, we.Failures[i].Rejected = false, true
-		}
-	}
-	return we
 }

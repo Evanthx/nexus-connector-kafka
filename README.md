@@ -36,14 +36,14 @@ same topics:
  Inbound Connector                           namespace: kafka-test
 ┌──────────────────────────────┐  Nexus     ┌─────────────────────────────────┐
 │ consumer group member        │──────────▶ │ KafkaMessageReceiver.receive    │
-│  one operation per batch     │  endpoint  │  (your service; one call per    │
-└──────────────────────────────┘            │   batch)                        │
+│  one operation per message   │  endpoint  │  (your service; one call per    │
+└──────────────────────────────┘            │   message)                      │
                                             └─────────────────────────────────┘
 
  namespace: kafka-test                       namespace: connectors
 ┌──────────────────────────────┐  Nexus     ┌─────────────────────────────────┐
 │ your workflow                │──────────▶ │ Outbound Connector:             │
-│  write(topic, messages)      │  endpoint  │  KafkaService.write →           │
+│  write(topic, message)       │  endpoint  │  KafkaService.write →           │
 │                              │ ◀───────── │  writes to Kafka                │
 └──────────────────────────────┘            └─────────────────────────────────┘
 ```
@@ -56,26 +56,19 @@ Every team that connects Kafka to Temporal tends to build the same things:
   members. The Inbound Connector handles assignment, rebalancing, commits, and at-least-once
   delivery into Temporal, so each message reaches a Nexus operation without you writing any of
   that.
-- **At-least-once delivery guarantees.** A batch is committed only after Temporal accepts its
-  operations. If the Inbound Connector restarts before committing, a redelivered batch reuses its
-  operation ID, so an operation is never started twice, even if it failed: a failure is handled in
-  Temporal. With batches of more than one message, a message can still be delivered twice;
-  a route's `batchSize` of 1 rules that out.
+- **At-least-once delivery guarantees.** Each message gets its own operation, and is committed
+  only after Temporal accepts it. If the Inbound Connector restarts before committing, a message
+  read again reuses its operation ID (built from its partition and offset), so its operation is
+  never started twice, even if it failed: a failure is handled in Temporal.
 - **Dead-letter handling.** Messages too large to deliver go to a dead-letter topic instead of
   stalling the stream indefinitely.
 - **Rate limiting.** A route's `maxMessagesPerMinute` caps how many messages a minute go into
   Temporal, so a burst on the topic can't overwhelm your service; the rest wait in Kafka.
-- **Writing in batches.** One `write` takes many messages, which costs one Nexus operation for the
-  whole batch. A batch that ends with some messages not written fails with an error whose details
-  list every message that wasn't written, by its index in the batch, with Kafka's reason. **Every
-  message not in that list was written**, so resend only the listed ones. The error is `Rejected` if Kafka refused a
-  message for good (such as one over the broker's size limit: fix it first), or `PartlyWritten`
-  if the rest failed for a reason that may pass (resend them as they are). Kafka accepts or
-  refuses each partition's share of a batch as a whole, so a refused message can take messages
-  with nothing wrong with them along with it; they are listed with the same reason. A write that
-  wrote nothing, such as with Kafka unreachable, is retried for you until your call times out.
-  Delivery is at least once: a write whose reply is lost (the Outbound Connector crashing after
-  Kafka accepted it, or Kafka taking too long to confirm it) is retried, and its messages are
+- **Writing with retries.** One `write` writes one message and returns its partition and offset.
+  It fails at once with `Rejected` if Kafka refused the message for good (such as one over the
+  broker's size limit: fix it first) or the topic isn't allowed. Any other failure, such as Kafka
+  unreachable, is retried for you until your call times out. Delivery is at least once: a write whose reply is lost (the Outbound Connector crashing after
+  Kafka accepted it, or Kafka taking too long to confirm it) is retried, and its message is
   written again. Consumers that can't tolerate a duplicate drop them by `dedupe-id`.
 - **Identifying retried writes.** The Outbound Connector adds a `dedupe-id` header to each written
   message, the same on every retry, so consumers can drop a message a retried write sent twice.
@@ -107,34 +100,18 @@ It is not a fit when:
 
 ## Message order
 
-**By default, batches can be processed out of order.** The Inbound Connector goes as fast as it
-can (a route's `ordering` is `none` by default): it starts each batch's operation without waiting for the one before,
-so your receiver can use every worker it has. Messages within one operation are in offset order,
-but two batches from the same partition can run at the same time and finish in either order, and a
-failed operation doesn't hold back the ones after it.
+**Messages can be processed out of order.** The Inbound Connector starts each message's operation
+without waiting for the one before to complete, so your receiver can use every worker it has.
+Operations start in offset order, but two messages from the same partition can run at the same time
+and finish in either order, and a failed operation doesn't hold back the ones after it. If your
+receiver needs order, it must restore it itself, such as by comparing offsets.
 
-**To process each partition in order, set a route's `ordering` to `partition`.** The Inbound Connector
-then waits for each operation to complete before starting the next one for that partition, and
-commits only then. Partitions still run in parallel; Kafka never orders messages across partitions.
-
-- **It is slower.** At most one operation per partition runs at a time, so parallelism is the number
-  of partitions: with 6 partitions, 6 operations at once, however many workers you have. Add
-  partitions to go faster. A batch's partitions must all finish before the next batch is read.
-- **A failed operation isn't started again, and the partition moves on.** Its messages were
-  delivered, so whatever the failure (retryable or not, a timeout, a cancel or a terminate), the
-  operation isn't run again and its messages don't go to the dead-letter topic. The failure is
-  logged as an error and handled in Temporal: fix the receiver and reset its workflow (see
-  [Troubleshooting](docs/troubleshooting.md#when-an-inbound-connector-operation-fails)). Messages
-  after it are processed meanwhile.
-- **Order covers only what the operation waits for.** Back the receiver's operation with a workflow
-  that does the work before it completes. An operation that only starts the work and returns lets
-  the next batch start while that work still runs.
-
-**Either way, a message can be delivered more than once.** If the Inbound Connector stops after
-starting a batch's operation but before committing, the batch is delivered again. Make the receiver
-idempotent: process each message in a workflow or activity whose ID is derived from the message,
-such as `<topic>-<partition>-<offset>`, so a second start for a message already handled is
-rejected as a duplicate.
+**A message is never delivered to two operations.** If the Inbound Connector stops
+after starting a message's operation but before committing, the message is read again, gets the
+same operation ID, and doesn't start a second operation. Still make the receiver idempotent, as a
+receiver should be: process each message in a workflow or activity whose ID is derived from the
+message, such as `<topic>-<partition>-<offset>`, so a second start for a message already handled
+is rejected as a duplicate.
 
 See [How it works: ordering](docs/how-it-works.md#ordering).
 
@@ -162,11 +139,17 @@ for every variable, and [the setup page](docs/setup.md#work-out-your-settings-in
 your settings before running either program.
 
 **Is delivery at-least-once or exactly-once?**
-At-least-once. The Inbound Connector commits a batch only after Temporal accepts its operations. If
-it restarts before committing, the batch is delivered again. Set a route's `batchSize` to 1 to ensure each
-message always has the same operation ID and can't be delivered twice with different offsets. The
+At-least-once. The Inbound Connector commits a message only after Temporal accepts its operation. If
+it restarts before committing, the message is read again, but its operation ID comes from its
+partition and offset, so it never starts a second operation. The
 Outbound Connector's `write` adds a `dedupe-id` header that is stable across retries; use it to
 deduplicate on the consumer side.
+
+**How fast does the Inbound Connector go, and what does it cost?**
+Each message is its own Nexus operation, so each costs one operation (and whatever your receiver
+runs). Each route reads one message at a time, so an Inbound Connector starts roughly one operation
+per round trip to Temporal per route. To go faster, run more Inbound Connectors in the route's
+consumer group, up to one per partition. See [How it works: cost](docs/how-it-works.md#cost).
 
 **Can my data reach Temporal only encrypted?**
 Yes. Set `TEMPORAL_CODEC_ENDPOINT` to your payload codec server on both programs, or build them
@@ -182,7 +165,7 @@ Inbound Connector's consumer group has no committed offsets yet. See
 **What is the difference between the Inbound Connector and the Outbound Connector?**
 The Inbound Connector pushes every message into Temporal as it arrives: it is a live member of a
 consumer group, delivers continuously, scales across partitions, and costs nothing while the topic is idle.
-The Outbound Connector lets workflows write messages through `write`. Both can run on the same
+The Outbound Connector lets workflows write messages through `write`, one per call. Both can run on the same
 topic at the same time.
 See [How it works](docs/how-it-works.md) for more detail.
 
@@ -198,7 +181,7 @@ See [How it works](docs/how-it-works.md) for more detail.
   and end-to-end tests.
 - [Typed clients](docs/clients.md): the contract, and generating clients for Go, Python,
   TypeScript, and Java.
-- [How it works](docs/how-it-works.md): folders, the contract, reading in batches, the Inbound
+- [How it works](docs/how-it-works.md): folders, the contract, reading one message at a time, the Inbound
   Connector and the Outbound Connector in depth, cost, and possible future changes.
 - [Encryption](docs/encryption.md): encrypting every payload so data reaches Temporal only
   encrypted, with your codec server or a codec compiled in, and trying it in the demo.

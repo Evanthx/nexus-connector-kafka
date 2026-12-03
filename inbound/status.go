@@ -24,11 +24,9 @@ func (r *reader) reportStatus(ctx context.Context) {
 		if since < r.statusInterval {
 			continue
 		}
-		if started := r.batchStarted.Load(); started != 0 {
-			// Most often ordered mode waiting for a long operation; otherwise retries, which log
-			// their own warnings, or the rate limit.
-			r.logger.Info("Still delivering a batch: waiting for its operations to start, or with ordering partition "+
-				"to complete", "for", time.Since(time.Unix(0, started)).Round(time.Second).String())
+		if started := r.deliveryStarted.Load(); started != 0 {
+			// Retries, which log their own warnings, or the rate limit.
+			r.logger.Info("Still delivering a message: waiting for its operation to start", "for", time.Since(time.Unix(0, started)).Round(time.Second).String())
 			continue
 		}
 		parts := r.partitions()

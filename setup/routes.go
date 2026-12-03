@@ -8,7 +8,6 @@ import (
 	"maps"
 	"os"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -31,12 +30,8 @@ type Route struct {
 	StartFrom            kafka.StartFrom
 	DeadLetterTopic      string // "" when DeleteDeadLetters
 	DeleteDeadLetters    bool
-	BatchSize            int
-	BatchTimeLimit       time.Duration
 	OperationTimeout     time.Duration
-	MaxInputBytes        int
-	MaxMessagesPerMinute int  // 0 for no limit
-	Ordered              bool // ordering "partition"
+	MaxMessagesPerMinute int // 0 for no limit
 	// Origin says where each field's value came from: FromRoute or FromDefaults. A field not in it
 	// has its built-in default.
 	Origin map[string]Origin
@@ -64,19 +59,12 @@ type RouteField struct {
 	set func(r *Route, raw json.RawMessage) error
 }
 
-// DefaultMaxInputBytes is under Temporal's 2 MiB payload limit by 64 KiB: the limit applies to the
-// whole payload, metadata included, and the size the Inbound Connector counts is an estimate of the
-// encoded records.
-const DefaultMaxInputBytes = 2*1024*1024 - 64*1024
-
 // builtIn is a route with every built-in default. Topic, endpoint, group, service and operation
 // have none: they say where messages come from and go, so they are never guessed.
 func builtIn() Route {
 	return Route{
 		StartFrom:        kafka.StartFromOldest,
-		BatchSize:        100,
 		OperationTimeout: 24 * time.Hour,
-		MaxInputBytes:    DefaultMaxInputBytes,
 	}
 }
 
@@ -89,7 +77,7 @@ var RouteFields = []RouteField{
 	},
 	{
 		Name: "endpoint", RouteOnly: true, Default: "required",
-		Help: "The Nexus endpoint the route delivers batches to. It routes to the receiver you implement, " +
+		Help: "The Nexus endpoint the route delivers messages to, one operation per message. It routes to the receiver you implement, " +
 			"`KafkaMessageReceiver.receive`.",
 		set: text(func(r *Route, v string) { r.Endpoint = v }),
 	},
@@ -108,7 +96,7 @@ var RouteFields = []RouteField{
 	},
 	{
 		Name: "operation", Default: "required",
-		Help: "The operation started for each batch, such as `" + kafkaapi.KafkaMessageReceiver.Receive.Name() + "`, the contract's name. " +
+		Help: "The operation started for each message, such as `" + kafkaapi.KafkaMessageReceiver.Receive.Name() + "`, the contract's name. " +
 			"Set it on the route or in `defaults`.",
 		set: text(func(r *Route, v string) { r.Operation = v }),
 	},
@@ -152,58 +140,17 @@ var RouteFields = []RouteField{
 		},
 	},
 	{
-		Name: "batchSize", Default: "`100`",
-		Help: "The most messages in one batch, and so in one Nexus operation per partition. `1` for one operation per " +
-			"message, which also rules out a message being delivered twice.",
-		set: whole(1, func(r *Route, n int) { r.BatchSize = n }),
-	},
-	{
-		Name: "batchTimeLimit", Default: "`\"0s\"` (deliver as soon as there are messages)",
-		Help: "How long a batch waits to fill, such as `\"500ms\"` or `\"1s\"`. Waiting makes fewer, fuller batches on a " +
-			"quiet topic, which costs fewer operations.",
-		set: duration(func(r *Route, d time.Duration) { r.BatchTimeLimit = d }, 0),
-	},
-	{
 		Name: "operationTimeout", Default: "`\"24h\"`",
 		Help: "How long each operation may take, such as `\"30m\"` or `\"24h\"`. More than 0.",
 		set:  duration(func(r *Route, d time.Duration) { r.OperationTimeout = d }, 24*time.Hour),
 	},
 	{
-		Name: "maxInputBytes", Default: "`" + strconv.Itoa(DefaultMaxInputBytes) + "` (2 MiB less 64 KiB)",
-		Help: "The largest encoded batch sent to one operation. Larger batches are split; a single larger message goes " +
-			"to the dead-letter topic.",
-		set: whole(1, func(r *Route, n int) { r.MaxInputBytes = n }),
-	},
-	{
 		Name: "maxMessagesPerMinute", Default: "`0` (no limit)",
 		Help: "The most messages this route sends to Temporal a minute, such as `600`, spread evenly: it waits before " +
-			"each operation until the batch fits, and the waiting messages stay in Kafka. At least `batchSize`; " +
+			"each operation until its turn, and the waiting messages stay in Kafka. " +
 			"`0` for no limit. The limit is per route and per process: three Inbound Connectors with `600` send up to " +
 			"1,800 a minute between them. Messages sent to the dead-letter topic don't count.",
 		set: whole(0, func(r *Route, n int) { r.MaxMessagesPerMinute = n }),
-	},
-	{
-		Name: "ordering", Default: "`none`",
-		Help: "`none` to start each batch's operation without waiting for the one before, as fast as possible, but a " +
-			"later batch can be processed before an earlier one. `partition` to process each partition's messages in " +
-			"order: wait for each operation to complete before starting the next for that partition, and commit only " +
-			"then. A failed operation isn't started again or dead-lettered: it is logged, handled in Temporal, and " +
-			"the partition carries on. See [Ordering](how-it-works.md#ordering).",
-		set: func(r *Route, raw json.RawMessage) error {
-			v, err := str(raw)
-			if err != nil {
-				return err
-			}
-			switch v {
-			case "", "none":
-				r.Ordered = false
-			case "partition":
-				r.Ordered = true
-			default:
-				return fmt.Errorf(`must be "none" or "partition", not %q`, v)
-			}
-			return nil
-		},
 	},
 }
 
@@ -439,7 +386,7 @@ func checkRoute(r Route) []string {
 	problems = append(problems, required("endpoint", r.Endpoint, "the Nexus endpoint to deliver to")...)
 	problems = append(problems, required("group", r.Group, "the consumer group the route joins")...)
 	problems = append(problems, required("service", r.Service, "the Nexus service the receiver serves, on the route or in defaults")...)
-	problems = append(problems, required("operation", r.Operation, "the operation started for each batch, on the route or in defaults")...)
+	problems = append(problems, required("operation", r.Operation, "the operation started for each message, on the route or in defaults")...)
 	switch {
 	case r.DeadLetterTopic == "" && !r.DeleteDeadLetters:
 		problems = append(problems, "set deadLetterTopic, the topic undeliverable messages go to, or deleteDeadLetters to true to delete them instead")
@@ -453,10 +400,6 @@ func checkRoute(r Route) []string {
 	}
 	if r.OperationTimeout <= 0 {
 		problems = append(problems, "operationTimeout must be more than 0")
-	}
-	if r.MaxMessagesPerMinute > 0 && r.BatchSize > r.MaxMessagesPerMinute {
-		problems = append(problems, fmt.Sprintf("batchSize (%d) is more than maxMessagesPerMinute (%d), so a full batch could never be sent: "+
-			"set batchSize to %d or less, or raise maxMessagesPerMinute", r.BatchSize, r.MaxMessagesPerMinute, r.MaxMessagesPerMinute))
 	}
 	return problems
 }
@@ -593,12 +536,8 @@ const RoutesExample = `{
     "startFrom": "oldest",
     "deadLetterTopic": "dead-letters",
     "deleteDeadLetters": false,
-    "batchSize": 100,
-    "batchTimeLimit": "0s",
     "operationTimeout": "24h",
-    "maxInputBytes": 2031616,
-    "maxMessagesPerMinute": 0,
-    "ordering": "none"
+    "maxMessagesPerMinute": 0
   },
   "routes": [
     { "topic": "orders", "endpoint": "orders-receiver", "group": "orders-reader" },
@@ -610,12 +549,8 @@ const RoutesExample = `{
       "operation": "receive",
       "startFrom": "newest",
       "deleteDeadLetters": true,
-      "batchSize": 1,
-      "batchTimeLimit": "1s",
       "operationTimeout": "1h",
-      "maxInputBytes": 1048576,
-      "maxMessagesPerMinute": 600,
-      "ordering": "partition"
+      "maxMessagesPerMinute": 600
     }
   ]
 }

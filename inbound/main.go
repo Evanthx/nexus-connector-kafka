@@ -1,6 +1,6 @@
 // Command inbound is the Inbound Connector. It streams the topics its routes name into Temporal:
-// for each route, it joins a consumer group and starts one standalone Nexus operation per partition
-// of each batch, through the route's Nexus endpoint. It only sends messages in: it doesn't wait for
+// for each route, it joins a consumer group and starts one standalone Nexus operation per message,
+// one message at a time, through the route's Nexus endpoint. It only sends messages in: it doesn't wait for
 // results. Run several to share the topics' partitions; every process runs every route.
 //
 // Settings come from the environment: every variable it reads is listed in setup.Inbound, and the
@@ -109,9 +109,6 @@ func newReader(cfg config, route setup.Route, sender nexussend.Sender, deadLette
 		group:             route.Group,
 		deadLetterTopic:   route.DeadLetterTopic,
 		deleteDeadLetters: route.DeleteDeadLetters,
-		batchSize:         route.BatchSize,
-		timeLimit:         route.BatchTimeLimit,
-		maxInputBytes:     route.MaxInputBytes,
 		logger:            logger,
 		retryDelay:        nexussend.Backoff,
 		statusInterval:    cfg.statusInterval,
@@ -140,10 +137,10 @@ func runReaders(ctx context.Context, readers []*reader) error {
 }
 
 // newSender returns the sender for route's operations: it starts each one on route's endpoint,
-// retrying until it starts, and, with maxMessagesPerMinute set, waits for each batch to fit in the
-// rate first. The rate limit is outside the retries, so a retried start isn't counted twice.
+// retrying until it starts, and, with maxMessagesPerMinute set, waits for each message's turn in
+// the rate first. The rate limit is outside the retries, so a retried start isn't counted twice.
 func newSender(c client.Client, route setup.Route, logger *slog.Logger) (nexussend.Sender, error) {
-	nexus, err := nexussend.NewNexus(c, route.Endpoint, route.Service, route.Operation, route.OperationTimeout, route.Ordered)
+	nexus, err := nexussend.NewNexus(c, route.Endpoint, route.Service, route.Operation, route.OperationTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -151,13 +148,12 @@ func newSender(c client.Client, route setup.Route, logger *slog.Logger) (nexusse
 }
 
 // layers wraps base in the retries and, if route sets one, the rate limit, with the rate limit
-// outside, so each batch is counted once however many attempts its start takes. Each route has its
+// outside, so each message is counted once however many attempts its start takes. Each route has its
 // own, so one route's limit never slows another.
 func layers(base nexussend.Sender, route setup.Route, retryDelay func(attempt int) time.Duration, logger *slog.Logger) (nexussend.Sender, error) {
 	var sender nexussend.Sender = nexussend.NewRetrying(base, retryDelay, logger)
 	if route.MaxMessagesPerMinute == 0 {
 		return sender, nil
 	}
-	// The route rules keep batchSize <= maxMessagesPerMinute, and every operation holds at most one batch.
-	return nexussend.NewRateLimited(sender, route.MaxMessagesPerMinute, route.BatchSize)
+	return nexussend.NewRateLimited(sender, route.MaxMessagesPerMinute)
 }

@@ -17,10 +17,10 @@ import (
 
 func TestParseRoutes_DefaultsAndOverrides(t *testing.T) {
 	routes, err := ParseRoutes([]byte(`{
-		"defaults": {"deadLetterTopic": "dlq", "batchSize": 10, "service": "KafkaMessageReceiver", "operation": "receive"},
+		"defaults": {"deadLetterTopic": "dlq", "maxMessagesPerMinute": 600, "service": "KafkaMessageReceiver", "operation": "receive"},
 		"routes": [
 			{"topic": "orders", "endpoint": "orders-receiver", "group": "orders-reader"},
-			{"topic": "customers", "endpoint": "c", "batchSize": 5, "group": "mine", "ordering": "partition", "service": "Mine"}
+			{"topic": "customers", "endpoint": "c", "maxMessagesPerMinute": 300, "group": "mine", "service": "Mine"}
 		]}`))
 	require.NoError(t, err)
 	require.Len(t, routes, 2)
@@ -29,26 +29,23 @@ func TestParseRoutes_DefaultsAndOverrides(t *testing.T) {
 	require.Equal(t, "orders", orders.Topic)
 	require.Equal(t, "orders-reader", orders.Group, "used as is")
 	require.Equal(t, "dlq", orders.DeadLetterTopic, "from defaults")
-	require.Equal(t, 10, orders.BatchSize, "from defaults")
+	require.Equal(t, 600, orders.MaxMessagesPerMinute, "from defaults")
 	require.Equal(t, "KafkaMessageReceiver", orders.Service, "from defaults")
 	require.Equal(t, "receive", orders.Operation, "from defaults")
 	require.Equal(t, kafka.StartFromOldest, orders.StartFrom)
 	require.Equal(t, 24*time.Hour, orders.OperationTimeout)
-	require.Equal(t, DefaultMaxInputBytes, orders.MaxInputBytes)
-	require.False(t, orders.Ordered)
-	require.Equal(t, FromDefaults, orders.Origin["batchSize"])
+	require.Equal(t, FromDefaults, orders.Origin["maxMessagesPerMinute"])
 	require.Equal(t, FromRoute, orders.Origin["topic"])
 	require.Equal(t, FromDefaults, orders.Origin["service"])
 	require.Equal(t, FromDefaults, orders.Origin["operation"])
 	require.NotContains(t, orders.Origin, "startFrom", "built in")
 
 	customers := routes[1]
-	require.Equal(t, 5, customers.BatchSize, "the route wins")
-	require.Equal(t, FromRoute, customers.Origin["batchSize"])
+	require.Equal(t, 300, customers.MaxMessagesPerMinute, "the route wins")
+	require.Equal(t, FromRoute, customers.Origin["maxMessagesPerMinute"])
 	require.Equal(t, "mine", customers.Group, "used as is")
 	require.Equal(t, "Mine", customers.Service, "the route wins")
 	require.Equal(t, "receive", customers.Operation, "from defaults")
-	require.True(t, customers.Ordered)
 }
 
 // An empty string in a route clears a default.
@@ -65,15 +62,28 @@ func TestParseRoutes_SyntaxErrorHasLineAndColumn(t *testing.T) {
 func TestParseRoutes_Strict(t *testing.T) {
 	_, err := ParseRoutes([]byte(`{
 		"version": 1,
-		"defaults": {"endpoint": "e", "batchsize": 5, "batchSize": "5"},
-		"routes": [{"topic": "t", "endpoint": "e", "deleteDeadLetters": "yes", "groupPrefix": "x", "batchTimeLimit": 5}]}`))
+		"defaults": {"endpoint": "e", "maxmessagesperminute": 5, "maxMessagesPerMinute": "5"},
+		"routes": [{"topic": "t", "endpoint": "e", "deleteDeadLetters": "yes", "groupPrefix": "x", "operationTimeout": 5}]}`))
 	require.EqualError(t, err, `unknown key "version": only defaults and routes are allowed`+"\n"+
-		`defaults.batchSize must be a whole number, at least 1, not "5"`+"\n"+
-		`defaults: unknown key "batchsize"`+"\n"+
 		`defaults: unknown key "endpoint": set it on each route`+"\n"+
-		`routes[0] (t): batchTimeLimit must be a duration as a string, such as "500ms" or "1h"`+"\n"+
+		`defaults.maxMessagesPerMinute must be a whole number, at least 0, not "5"`+"\n"+
+		`defaults: unknown key "maxmessagesperminute"`+"\n"+
 		`routes[0] (t): deleteDeadLetters must be true or false`+"\n"+
-		`routes[0] (t): unknown key "groupPrefix"`)
+		`routes[0] (t): unknown key "groupPrefix"`+"\n"+
+		`routes[0] (t): operationTimeout must be a duration as a string, such as "500ms" or "1h"`)
+}
+
+// The batching and ordering settings are gone: a route that still sets them fails, in defaults or
+// on a route, rather than being silently ignored.
+func TestParseRoutes_RemovedSettingsAreUnknown(t *testing.T) {
+	_, err := ParseRoutes([]byte(`{
+		"defaults": {"service": "S", "operation": "op", "deleteDeadLetters": true, "batchSize": 10, "ordering": "none"},
+		"routes": [{"topic": "t", "endpoint": "e", "group": "g", "batchTimeLimit": "1s", "maxInputBytes": 1000, "ordering": "partition"}]}`))
+	require.EqualError(t, err, `defaults: unknown key "batchSize"`+"\n"+
+		`defaults: unknown key "ordering"`+"\n"+
+		`routes[0] (t): unknown key "batchTimeLimit"`+"\n"+
+		`routes[0] (t): unknown key "maxInputBytes"`+"\n"+
+		`routes[0] (t): unknown key "ordering"`)
 }
 
 func TestParseRoutes_Rules(t *testing.T) {
@@ -101,17 +111,13 @@ func TestParseRoutes_Rules(t *testing.T) {
 		{"no service", `{"routes": [{"topic": "t", "endpoint": "e", "group": "g", "operation": "op", "deleteDeadLetters": true}]}`,
 			"routes[0] (t): set service: the Nexus service the receiver serves, on the route or in defaults"},
 		{"no operation", `{"routes": [{"topic": "t", "endpoint": "e", "group": "g", "service": "S", "deleteDeadLetters": true}]}`,
-			"routes[0] (t): set operation: the operation started for each batch, on the route or in defaults"},
+			"routes[0] (t): set operation: the operation started for each message, on the route or in defaults"},
 		{"dead letters to a source", `{"defaults": {"deadLetterTopic": "b", "service": "S", "operation": "op"}, "routes": [{"topic": "a", "endpoint": "e", "group": "ga"}, {"topic": "b", "endpoint": "e", "group": "gb", "deadLetterTopic": "x"}]}`,
 			`routes[0] (a): deadLetterTopic "b" is the topic routes[1] (b) streams: dead letters must go to a topic no route reads`},
 		{"dead letters to itself", `{"routes": [{"topic": "a", "endpoint": "e", "group": "g", "service": "S", "operation": "op", "deadLetterTopic": "a"}]}`,
 			`routes[0] (a): deadLetterTopic "a" is the topic routes[0] (a) streams: dead letters must go to a topic no route reads`},
 		{"operation timeout", `{"routes": [{"topic": "t", "endpoint": "e", "group": "g", "service": "S", "operation": "op", "deleteDeadLetters": true, "operationTimeout": "0s"}]}`,
 			"routes[0] (t): operationTimeout must be more than 0"},
-		{"rate below batch", `{"routes": [{"topic": "t", "endpoint": "e", "group": "g", "service": "S", "operation": "op", "deleteDeadLetters": true, "batchSize": 100, "maxMessagesPerMinute": 50}]}`,
-			"routes[0] (t): batchSize (100) is more than maxMessagesPerMinute (50), so a full batch could never be sent: set batchSize to 50 or less, or raise maxMessagesPerMinute"},
-		{"ordering", `{"routes": [{"topic": "t", "endpoint": "e", "deleteDeadLetters": true, "ordering": "strict"}]}`,
-			`routes[0] (t): ordering must be "none" or "partition", not "strict"`},
 		{"startFrom", `{"routes": [{"topic": "t", "endpoint": "e", "deleteDeadLetters": true, "startFrom": "latest"}]}`,
 			`routes[0] (t): startFrom must be "oldest" or "newest", not "latest"`},
 	} {
@@ -201,7 +207,7 @@ func TestParseRoutes_ReceiverAndGroupRequired(t *testing.T) {
 	_, err := ParseRoutes([]byte(`{"defaults": {"deleteDeadLetters": true}, "routes": [{"topic": "t", "endpoint": "e"}]}`))
 	require.EqualError(t, err, "routes[0] (t): set group: the consumer group the route joins\n"+
 		"routes[0] (t): set service: the Nexus service the receiver serves, on the route or in defaults\n"+
-		"routes[0] (t): set operation: the operation started for each batch, on the route or in defaults")
+		"routes[0] (t): set operation: the operation started for each message, on the route or in defaults")
 
 	routes, err := ParseRoutes([]byte(`{"defaults": {"deleteDeadLetters": true, "service": "S", "operation": "op"}, "routes": [
 		{"topic": "a", "endpoint": "e", "group": "ga"},
@@ -216,15 +222,14 @@ func TestParseRoutes_ReceiverAndGroupRequired(t *testing.T) {
 // "" is the same as leaving a field out: the route takes the value from defaults, not the built-in.
 func TestParseRoutes_EmptyIsUnset(t *testing.T) {
 	routes, err := ParseRoutes([]byte(`{
-		"defaults": {"service": "MyReceiver", "operation": "op", "batchTimeLimit": "2s", "deadLetterTopic": "dlq", "startFrom": ""},
-		"routes": [{"topic": "t", "endpoint": "e", "group": "g", "service": "", "batchTimeLimit": "", "deadLetterTopic": "", "ordering": ""}]}`))
+		"defaults": {"service": "MyReceiver", "operation": "op", "operationTimeout": "2s", "deadLetterTopic": "dlq", "startFrom": ""},
+		"routes": [{"topic": "t", "endpoint": "e", "group": "g", "service": "", "operationTimeout": "", "deadLetterTopic": ""}]}`))
 	require.NoError(t, err)
 	r := routes[0]
 	require.Equal(t, "MyReceiver", r.Service)
-	require.Equal(t, 2*time.Second, r.BatchTimeLimit)
+	require.Equal(t, 2*time.Second, r.OperationTimeout)
 	require.Equal(t, "dlq", r.DeadLetterTopic)
 	require.Equal(t, kafka.StartFromOldest, r.StartFrom, "\"\" in defaults: the built-in")
-	require.False(t, r.Ordered)
 }
 
 // A route picks dead-lettering or deleting whatever defaults says; both on one route is an error.
@@ -249,12 +254,12 @@ func TestParseRoutes_RouteOverridesDeadLetters(t *testing.T) {
 // null is the same as "" and as leaving a field out, on every kind of field.
 func TestParseRoutes_NullIsUnset(t *testing.T) {
 	routes, err := ParseRoutes([]byte(`{
-		"defaults": {"service": "MyReceiver", "operation": "op", "batchSize": 7, "deleteDeadLetters": true, "startFrom": null},
-		"routes": [{"topic": "t", "endpoint": "e", "group": "g", "service": null, "batchSize": null, "deadLetterTopic": null, "deleteDeadLetters": null}]}`))
+		"defaults": {"service": "MyReceiver", "operation": "op", "maxMessagesPerMinute": 7, "deleteDeadLetters": true, "startFrom": null},
+		"routes": [{"topic": "t", "endpoint": "e", "group": "g", "service": null, "maxMessagesPerMinute": null, "deadLetterTopic": null, "deleteDeadLetters": null}]}`))
 	require.NoError(t, err)
 	r := routes[0]
 	require.Equal(t, "MyReceiver", r.Service)
-	require.Equal(t, 7, r.BatchSize)
+	require.Equal(t, 7, r.MaxMessagesPerMinute)
 	require.True(t, r.DeleteDeadLetters, "null doesn't override defaults' true")
 	require.Empty(t, r.DeadLetterTopic)
 	require.Equal(t, kafka.StartFromOldest, r.StartFrom)
@@ -270,5 +275,5 @@ func TestParseRoutes_BlankEndpointAndGroup(t *testing.T) {
 	require.EqualError(t, err, "routes[0] (a): endpoint is blank: set the Nexus endpoint to deliver to\n"+
 		"routes[1] (b): group is blank: set the consumer group the route joins\n"+
 		"routes[2] (c): service is blank: set the Nexus service the receiver serves, on the route or in defaults\n"+
-		"routes[2] (c): operation is blank: set the operation started for each batch, on the route or in defaults")
+		"routes[2] (c): operation is blank: set the operation started for each message, on the route or in defaults")
 }
