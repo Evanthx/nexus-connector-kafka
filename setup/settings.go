@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/temporalio/nexus-connector-kafka/nexus-connector-shared/settings"
-	"github.com/temporalio/nexus-connector-kafka/nexus-connector-shared/temporalclient"
 )
 
 // Inbound is the Inbound Connector's process and every environment variable it reads.
@@ -50,10 +49,8 @@ var Outbound = &settings.Program{
 // temporalSection is the Temporal variables both programs show. The Temporal SDK's envconfig reads
 // them, so they have no check here.
 var temporalSection = settings.Temporal{
-	Namespace: temporalclient.DefaultNamespace,
 	NamespaceHelp: "The namespace the program runs in. The Inbound Connector needs standalone Nexus operations enabled in it; the " +
-		"Outbound Connector needs nothing extra. All connectors default to `" +
-		temporalclient.DefaultNamespace + "` and are kept apart by task queue.",
+		"Outbound Connector needs nothing extra. There is no default: the program won't start unless this or the profile file sets it.",
 	Docs: "See [Connecting to Temporal Cloud](#connecting-to-temporal-cloud).",
 }.Section()
 
@@ -89,11 +86,9 @@ var InboundStatusInterval = settings.Define(settings.Variable{
 // The Outbound Connector's own variables.
 var (
 	TaskQueue = settings.Define(settings.Variable{
-		Name:    "NEXUS_TASK_QUEUE",
-		Default: DefaultTaskQueue,
-		Help:    "The task queue the Outbound Connector's Nexus endpoint targets. Give each Outbound Connector in a namespace its own.",
-	}, settings.TextOr(DefaultTaskQueue))
+		Name:     "NEXUS_TASK_QUEUE",
+		Required: "yes",
+		Help: "The task queue the Outbound Connector polls and its Nexus endpoint targets, such as `nexus-connector-kafka`. " +
+			"There is no default. Give each Outbound Connector in a namespace its own.",
+	}, settings.RequiredText("NEXUS_TASK_QUEUE", "the task queue the Outbound Connector's Nexus endpoint targets"))
 )
-
-// DefaultTaskQueue is the Outbound Connector's task queue unless NEXUS_TASK_QUEUE says otherwise.
-const DefaultTaskQueue = "nexus-connector-kafka"

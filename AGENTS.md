@@ -46,11 +46,14 @@ names starting with `_` are fine. Changing topics takes a restart.
   instead of working around it. `docs/setup.md#connecting-to-kafka` maps hosted services to settings.
 
 Both programs connect to Temporal like the `temporal` CLI: `TEMPORAL_ADDRESS`,
-`TEMPORAL_NAMESPACE` (default `connectors`), `TEMPORAL_API_KEY`, `TEMPORAL_TLS_*`, and the
-CLI's profile file. `connectors` applies only when neither the variable nor the profile sets a
-namespace; any name works, including `default`. Nexus connectors share the `connectors`
-namespace and are kept apart by task queue, so two Outbound Connectors in one namespace, such as
-one per group of callers with different access, need different `NEXUS_TASK_QUEUE` values.
+`TEMPORAL_NAMESPACE`, `TEMPORAL_API_KEY`, `TEMPORAL_TLS_*`, and the CLI's profile file. The
+namespace is required (the variable or the profile's `namespace`); any name works, including
+`default`, and these docs use `connectors`. Nexus connectors can share a namespace and are kept
+apart by task queue, so two Outbound Connectors in one namespace, such as one per group of callers
+with different access, need different `NEXUS_TASK_QUEUE` values. Settings that decide where work
+runs or who shares it (namespace, `NEXUS_TASK_QUEUE`, each route's `group`, `service` and
+`operation`) have no default, so a missing one stops the program at startup instead of silently
+sending work to, or sharing a queue or consumer group with, another deployment.
 
 The setup page shows External variables (`HTTPS_PROXY`, `NO_PROXY`, read by gRPC for the Temporal
 connection only, never by Kafka) read-only and masked from its own environment, and shows what the
@@ -80,22 +83,24 @@ selected Temporal profile file sets beside each `TEMPORAL_*` field.
 4. **Create the dead-letter topics** in Kafka, or plan to set `deleteDeadLetters` to `true`. Each
    route needs one or the other, not both. A dead-letter topic can't be a topic any route streams.
 5. **Write the routes** as JSON, in `INBOUND_CONFIG` or a file named by `INBOUND_CONFIG_FILE`
-   (exactly one). A `defaults` section, then `routes`; each route sets `topic` and `endpoint`, and
-   overrides any default:
+   (exactly one). A `defaults` section, then `routes`; each route sets `topic`, `endpoint` and
+   `group`, and overrides any default:
 
    ```json
    {
-     "defaults": { "deadLetterTopic": "dead-letters", "batchSize": 100 },
+     "defaults": { "service": "KafkaMessageReceiver", "operation": "receive",
+                   "deadLetterTopic": "dead-letters", "batchSize": 100 },
      "routes": [
-       { "topic": "orders", "endpoint": "orders-receiver" },
-       { "topic": "customers", "endpoint": "customers-receiver", "ordering": "partition" }
+       { "topic": "orders", "endpoint": "orders-receiver", "group": "orders-reader" },
+       { "topic": "customers", "endpoint": "customers-receiver", "group": "customers-reader",
+         "ordering": "partition" }
      ]
    }
    ```
 
-   Fields (built-in default): `topic`, `endpoint`, `group` (routes only; group defaults to
-   `nexus-connector-kafka:<topic>:<endpoint>`), `service` (`KafkaMessageReceiver`), `operation`
-   (`receive`), `startFrom` (`oldest` or `newest`), `deadLetterTopic`, `deleteDeadLetters`
+   Fields (built-in default): `topic`, `endpoint`, `group` (required, routes only: the consumer
+   group, used as is), `service` and `operation` (required, on the route or in `defaults`; the
+   contract's are `KafkaMessageReceiver` and `receive`), `startFrom` (`oldest` or `newest`), `deadLetterTopic`, `deleteDeadLetters`
    (`false`), `batchSize` (100), `batchTimeLimit` (`"0s"`; `"1s"` lets batches fill on a quiet
    topic, which costs fewer operations), `operationTimeout` (`"24h"`), `maxInputBytes`,
    `maxMessagesPerMinute` (0, no limit; per route and per process, at least `batchSize`),
@@ -111,6 +116,7 @@ selected Temporal profile file sets beside each `TEMPORAL_*` field.
    | `KAFKA_BROKERS` | Comma-separated `host:port`. |
    | `KAFKA_USERNAME`, `KAFKA_PASSWORD`, `KAFKA_SASL_MECHANISM`, `KAFKA_TLS*` | Kafka login and TLS, if needed (see Requirements). |
    | `INBOUND_CONFIG` or `INBOUND_CONFIG_FILE` | The routes from step 5. |
+   | `TEMPORAL_NAMESPACE` | The Inbound Connector's namespace, such as `connectors`. Required (or the profile file's `namespace`). |
 
    Optional: `INBOUND_STATUS_INTERVAL` (`5m`), `KAFKA_CLIENT_LOG_LEVEL` (`warn`). `docs/setup.md`
    lists every variable. It starts no route until Kafka has every route's topic and dead-letter
@@ -127,7 +133,8 @@ selected Temporal profile file sets beside each `TEMPORAL_*` field.
    | `KAFKA_BROKERS` | As for the Inbound Connector. |
    | `KAFKA_TOPICS` | The topics callers may write to, comma-separated exact names. Each must exist at startup. |
    | `KAFKA_USERNAME`, `KAFKA_PASSWORD`, `KAFKA_SASL_MECHANISM`, `KAFKA_TLS*` | If needed. |
-   | `NEXUS_TASK_QUEUE` | Default `nexus-connector-kafka`. Give each Outbound Connector in a namespace its own. |
+   | `NEXUS_TASK_QUEUE` | Required, such as `nexus-connector-kafka`. Give each Outbound Connector in a namespace its own. |
+   | `TEMPORAL_NAMESPACE` | The Outbound Connector's namespace, such as `connectors`. Required (or the profile file's `namespace`). |
 
    Everyone who can call the endpoint can write to every listed topic. For callers with different
    access, run separate Outbound Connectors with their own `KAFKA_TOPICS`, `NEXUS_TASK_QUEUE` and
@@ -468,8 +475,8 @@ Needs Go SDK v1.50 or later (the standalone Nexus client).
   options from `temporalclient.Options`, then the dial), `Problems()` (every problem in one error,
   exit), the startup report, then `Ready(ctx, waits...)`: the payload codec first, then
   `kafka.ConnectAtStartup`. `ErrStopped` means interrupted while waiting: stop quietly.
-- `temporalclient.Options(env)`: envconfig from env (TEMPORAL_* and the profile file), namespace
-  defaulting to `connectors`, then `codec.Apply`. `Section` is the report's Temporal section.
+- `temporalclient.Options(env)`: envconfig from env (TEMPORAL_* and the profile file), an error
+  if neither sets the namespace (no default), then `codec.Apply`. `Section` is the report's Temporal section.
 - `report`: `Format`, `Section`, `Setting`, `Env` (marks defaults) for the startup reports.
 - `deadline`: a call's time limit, for Outbound Connectors whose calls run as standalone
   activities. This repo's Outbound Connector doesn't use it.
@@ -496,7 +503,7 @@ Needs Go SDK v1.50 or later (the standalone Nexus client).
   converter in `PayloadCodecs` (compiled in) and a remote codec for `TEMPORAL_CODEC_ENDPOINT` or
   the profile's codec section, with `X-Namespace` and `TEMPORAL_CODEC_AUTH`, and sets a failure
   converter on it with `EncodeCommonAttributes` (the SDK's default ignores the data converter). Not envconfig's
-  `IncludeRemoteCodec`, which sends the namespace before the `connectors` default applies.
+  `IncludeRemoteCodec`.
 - `WaitAtStartup` round-trips a test payload (`Check`) until it works, after the startup report;
   `Describe` is the report's `payload codec` line. `ErrUnchanged`: a codec that encodes nothing.
 

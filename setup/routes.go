@@ -25,7 +25,7 @@ import (
 type Route struct {
 	Topic                string
 	Endpoint             string
-	Group                string // the consumer group: the route's group, or nexus-connector-kafka:<topic>:<endpoint>
+	Group                string // the consumer group
 	Service              string
 	Operation            string
 	StartFrom            kafka.StartFrom
@@ -38,7 +38,7 @@ type Route struct {
 	MaxMessagesPerMinute int  // 0 for no limit
 	Ordered              bool // ordering "partition"
 	// Origin says where each field's value came from: FromRoute or FromDefaults. A field not in it
-	// has its built-in default (or, for group, the derived name).
+	// has its built-in default.
 	Origin map[string]Origin
 }
 
@@ -57,6 +57,7 @@ type RouteField struct {
 	Help    string // Markdown, for the docs and the setup page
 	Default string // for people: what applies when neither the route nor defaults sets it
 	// RouteOnly fields are set on each route, never in defaults: topic, endpoint and group.
+	// Required fields have no built-in default: the route or defaults must set them.
 	RouteOnly bool
 	// set parses raw, the field's JSON value, into r. An empty string means unset: the built-in
 	// default.
@@ -68,14 +69,10 @@ type RouteField struct {
 // encoded records.
 const DefaultMaxInputBytes = 2*1024*1024 - 64*1024
 
-// GroupPrefix starts the consumer group of a route that doesn't name one.
-const GroupPrefix = "nexus-connector-kafka:"
-
-// builtIn is a route with every built-in default.
+// builtIn is a route with every built-in default. Topic, endpoint, group, service and operation
+// have none: they say where messages come from and go, so they are never guessed.
 func builtIn() Route {
 	return Route{
-		Service:          kafkaapi.KafkaMessageReceiver.ServiceName,
-		Operation:        kafkaapi.KafkaMessageReceiver.Receive.Name(),
 		StartFrom:        kafka.StartFromOldest,
 		BatchSize:        100,
 		OperationTimeout: 24 * time.Hour,
@@ -97,24 +94,23 @@ var RouteFields = []RouteField{
 		set: text(func(r *Route, v string) { r.Endpoint = v }),
 	},
 	{
-		Name: "group", RouteOnly: true, Default: "`" + GroupPrefix + "<topic>:<endpoint>`",
+		Name: "group", RouteOnly: true, Default: "required",
 		Help: "The consumer group the route joins, used as is. Inbound Connectors with the same group share the topic's " +
-			"partitions. Don't share it with any other consumer; no two routes may use the same group.",
+			"partitions. Don't share it with any other consumer, or with an Inbound Connector in another environment; " +
+			"no two routes may use the same group.",
 		set: text(func(r *Route, v string) { r.Group = v }),
 	},
 	{
-		Name: "service", Default: "`" + kafkaapi.KafkaMessageReceiver.ServiceName + "`",
-		Help: "The Nexus service the receiver serves.",
-		set: text(func(r *Route, v string) {
-			r.Service = cmp(v, kafkaapi.KafkaMessageReceiver.ServiceName)
-		}),
+		Name: "service", Default: "required",
+		Help: "The Nexus service the receiver serves, such as `" + kafkaapi.KafkaMessageReceiver.ServiceName + "`, the contract's name. " +
+			"Set it on the route or in `defaults`.",
+		set: text(func(r *Route, v string) { r.Service = v }),
 	},
 	{
-		Name: "operation", Default: "`" + kafkaapi.KafkaMessageReceiver.Receive.Name() + "`",
-		Help: "The operation started for each batch.",
-		set: text(func(r *Route, v string) {
-			r.Operation = cmp(v, kafkaapi.KafkaMessageReceiver.Receive.Name())
-		}),
+		Name: "operation", Default: "required",
+		Help: "The operation started for each batch, such as `" + kafkaapi.KafkaMessageReceiver.Receive.Name() + "`, the contract's name. " +
+			"Set it on the route or in `defaults`.",
+		set: text(func(r *Route, v string) { r.Operation = v }),
 	},
 	{
 		Name: "startFrom", Default: "`oldest`",
@@ -209,14 +205,6 @@ var RouteFields = []RouteField{
 			return nil
 		},
 	},
-}
-
-// cmp is v, or def if v is empty.
-func cmp(v, def string) string {
-	if v == "" {
-		return def
-	}
-	return v
 }
 
 func str(raw json.RawMessage) (string, error) {
@@ -350,7 +338,7 @@ func applyDefaults(base *Route, raw json.RawMessage) []error {
 	return errs
 }
 
-// parseRoute is route i, raw, over base, with its group derived if it names none.
+// parseRoute is route i, raw, over base.
 func parseRoute(i int, base Route, raw json.RawMessage) (Route, []error) {
 	r := base
 	r.Origin = maps.Clone(base.Origin)
@@ -379,9 +367,6 @@ func parseRoute(i int, base Route, raw json.RawMessage) (Route, []error) {
 		errs[j] = fmt.Errorf("%s: %w", routeLabel(i, r.Topic), err)
 	}
 	overrideDeadLetters(&r)
-	if r.Group == "" {
-		r.Group = GroupPrefix + r.Topic + ":" + r.Endpoint
-	}
 	return r, errs
 }
 
@@ -431,7 +416,7 @@ func routeRules(routes []Route) error {
 		if j := sources[r.Topic]; r.Topic != "" && j != i {
 			problems = append(problems, fmt.Sprintf("the topic is in %s too: each topic goes in one route", routeLabel(j, r.Topic)))
 		}
-		if j, dup := groups[r.Group]; dup {
+		if j, dup := groups[r.Group]; r.Group != "" && dup {
 			problems = append(problems, fmt.Sprintf("the consumer group %q is %s's too: each route needs its own group", r.Group, routeLabel(j, routes[j].Topic)))
 		} else {
 			groups[r.Group] = i
@@ -451,16 +436,10 @@ func checkRoute(r Route) []string {
 	} else if err := CheckTopicName(r.Topic); err != nil {
 		problems = append(problems, err.Error())
 	}
-	switch {
-	case r.Endpoint == "":
-		problems = append(problems, "set endpoint: the Nexus endpoint to deliver to")
-	case strings.TrimSpace(r.Endpoint) == "":
-		problems = append(problems, "endpoint is blank: set the Nexus endpoint to deliver to")
-	default:
-	}
-	if r.Group != "" && strings.TrimSpace(r.Group) == "" {
-		problems = append(problems, "group is blank: set a consumer group, or leave group out to use the default")
-	}
+	problems = append(problems, required("endpoint", r.Endpoint, "the Nexus endpoint to deliver to")...)
+	problems = append(problems, required("group", r.Group, "the consumer group the route joins")...)
+	problems = append(problems, required("service", r.Service, "the Nexus service the receiver serves, on the route or in defaults")...)
+	problems = append(problems, required("operation", r.Operation, "the operation started for each batch, on the route or in defaults")...)
 	switch {
 	case r.DeadLetterTopic == "" && !r.DeleteDeadLetters:
 		problems = append(problems, "set deadLetterTopic, the topic undeliverable messages go to, or deleteDeadLetters to true to delete them instead")
@@ -480,6 +459,18 @@ func checkRoute(r Route) []string {
 			"set batchSize to %d or less, or raise maxMessagesPerMinute", r.BatchSize, r.MaxMessagesPerMinute, r.MaxMessagesPerMinute))
 	}
 	return problems
+}
+
+// required is the problem with the required field name whose value is v, if it is unset or blank;
+// what says what to set it to.
+func required(name, v, what string) []string {
+	switch {
+	case v == "":
+		return []string{fmt.Sprintf("set %s: %s", name, what)}
+	case strings.TrimSpace(v) == "":
+		return []string{fmt.Sprintf("%s is blank: set %s", name, what)}
+	}
+	return nil
 }
 
 // jsonError explains a JSON decoding error, with the line and column where it is.
@@ -591,9 +582,10 @@ func RoutesMarkdown() string {
 }
 
 // RoutesExample is a configuration with two routes: defaults lists every field that can have a
-// default, the first route only what can't (topic and endpoint), and the second every route field
-// but deadLetterTopic, since it deletes dead letters instead. TestRoutesExample fails if a field is
-// added without updating it, or if its defaults stop matching the built-in ones.
+// default, the first route only what can't (topic, endpoint and group), and the second every route
+// field but deadLetterTopic, since it deletes dead letters instead. TestRoutesExample fails if a field is
+// added without updating it, or if its defaults stop matching the built-in ones (service and
+// operation, which have none, name the contract's).
 const RoutesExample = `{
   "defaults": {
     "service": "KafkaMessageReceiver",
@@ -609,7 +601,7 @@ const RoutesExample = `{
     "ordering": "none"
   },
   "routes": [
-    { "topic": "orders", "endpoint": "orders-receiver" },
+    { "topic": "orders", "endpoint": "orders-receiver", "group": "orders-reader" },
     {
       "topic": "customers",
       "endpoint": "customers-receiver",

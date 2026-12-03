@@ -16,9 +16,9 @@ import (
 
 // The report says each route's limit and what it does, or that there is none.
 func TestReport_RateLimit(t *testing.T) {
-	env := inboundEnv(settings.Map{"INBOUND_CONFIG": `{"routes": [
-		{"topic": "events", "endpoint": "ep", "deleteDeadLetters": true, "batchSize": 10, "maxMessagesPerMinute": 600},
-		{"topic": "orders", "endpoint": "ep", "deleteDeadLetters": true}]}`})
+	env := inboundEnv(settings.Map{"INBOUND_CONFIG": `{"defaults": {"service": "KafkaMessageReceiver", "operation": "receive"}, "routes": [
+		{"topic": "events", "endpoint": "ep", "group": "eg", "deleteDeadLetters": true, "batchSize": 10, "maxMessagesPerMinute": 600},
+		{"topic": "orders", "endpoint": "ep", "group": "og", "deleteDeadLetters": true}]}`})
 	cfg, err := configFrom(env)
 	require.NoError(t, err)
 	report := cfg.report(env, client.Options{Namespace: "connectors", HostPort: "localhost:7233"})
@@ -69,7 +69,8 @@ func TestConfigFrom_StatusInterval(t *testing.T) {
 }
 
 func TestConfigFrom_Ordering(t *testing.T) {
-	env := inboundEnv(settings.Map{"INBOUND_CONFIG": `{"routes": [{"topic": "events", "endpoint": "ep", "deleteDeadLetters": true, "ordering": "partition"}]}`})
+	env := inboundEnv(settings.Map{"INBOUND_CONFIG": `{"routes": [{"topic": "events", "endpoint": "ep", "group": "eg", ` +
+		`"service": "KafkaMessageReceiver", "operation": "receive", "deleteDeadLetters": true, "ordering": "partition"}]}`})
 	cfg, err := configFrom(env)
 	require.NoError(t, err)
 	require.True(t, cfg.routes[0].Ordered)

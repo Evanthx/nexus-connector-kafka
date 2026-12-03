@@ -5,7 +5,8 @@
 //
 // Every environment variable it reads is listed in setup.Outbound: the KAFKA_* settings and its
 // own. It connects to Temporal with the standard TEMPORAL_* variables and the temporal
-// CLI's profile file; the namespace defaults to connectors.
+// CLI's profile file; one of them must set the namespace, and NEXUS_TASK_QUEUE must be set: neither
+// has a default.
 //
 // One process serves its topics through one Nexus endpoint. Callers with different access run
 // separate Outbound Connectors, each with its own KAFKA_TOPICS and NEXUS_TASK_QUEUE, behind an

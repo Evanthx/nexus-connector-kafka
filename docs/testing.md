@@ -14,7 +14,7 @@ tests, as CI does.
 What the tests cover:
 
 - `setup/`: parsing the Inbound Connector's routes (syntax errors with line and column, unknown
-  keys, wrong types), merging defaults, the derived consumer group, every route rule, and
+  keys, wrong types), merging defaults, the required group, service and operation, every route rule, and
   `KAFKA_TOPICS`.
 - `kafka/`: reading as a group member (batch size and time limits, commits, releasing a batch, a
   released first batch surviving a handoff, noticing a waiting rebalance, where it starts), fetch
@@ -105,10 +105,12 @@ go run ./test/inboundreceiver
 
 ```bash
 set -a; source test/kafka/.env; set +a
+export TEMPORAL_NAMESPACE=connectors
 go run ./inbound
 ```
 
-`.env` sets `INBOUND_CONFIG_FILE=test/kafka/routes.json`. The startup report shows each route with
+`.env` sets `INBOUND_CONFIG_FILE=test/kafka/routes.json`. The namespace has no default, so it is
+exported here. The startup report shows each route with
 its settings resolved, then the Inbound Connector delivers the 10 seeded customers and 3 seeded
 orders as one batch per partition. Terminal 2 logs each message:
 
@@ -147,6 +149,7 @@ temporal operator nexus endpoint create \
   --target-task-queue nexus-connector-kafka \
   --description-file ./endpoint-description.md
 set -a; source test/kafka/.env; set +a
+export TEMPORAL_NAMESPACE=connectors NEXUS_TASK_QUEUE=nexus-connector-kafka
 go run ./outbound
 ```
 

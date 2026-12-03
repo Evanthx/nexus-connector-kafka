@@ -7,14 +7,10 @@ import (
 
 	"github.com/nexus-rpc/sdk-go/nexus"
 	"github.com/temporalio/nexus-connector-kafka/generated/kafkaapi"
-	"github.com/temporalio/nexus-connector-kafka/setup"
 	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporalnexus"
 	"go.temporal.io/sdk/worker"
 )
-
-// defaultTaskQueue is the Outbound Connector's task queue unless NEXUS_TASK_QUEUE says otherwise.
-const defaultTaskQueue = setup.DefaultTaskQueue
 
 // replyMargin is how long before the Nexus request's deadline a write stops waiting for Kafka, so
 // the handler can still reply with why it failed rather than let the request time out.

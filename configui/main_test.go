@@ -120,7 +120,7 @@ func TestTest_ReportsEverySettingsProblemAsStartupDoes(t *testing.T) {
 	programs := ct.WithTemporalTimeout(programs, time.Second)
 	values := map[string]string{
 		"INBOUND_CONFIG":   `{"routes": [{"topic": "orders", "startFrom": "yesterday", "batchSize": 0, "deleteDeadLetters": true}]}`,
-		"TEMPORAL_ADDRESS": "127.0.0.1:1",
+		"TEMPORAL_ADDRESS": "127.0.0.1:1", "TEMPORAL_NAMESPACE": "connectors",
 	}
 	_, resp := ct.PostTest(t, configui.NewServer(pageTitle, ct.BaseEnv(t, nil), programs), configui.TestRequest{Program: "inbound", Values: values})
 	require.False(t, resp.OK)
@@ -182,15 +182,15 @@ func TestTest_InboundRoutes(t *testing.T) {
 	brokers := newCluster(t, []string{"orders", "customers", "orders-dlq"}, "m")
 	h := configui.NewServer(pageTitle, ct.BaseEnv(t, nil), programs)
 	req := configui.TestRequest{Program: "inbound", Values: map[string]string{
-		"KAFKA_BROKERS": brokers, "TEMPORAL_ADDRESS": "127.0.0.1:1",
-		"INBOUND_CONFIG": `{"defaults": {"deadLetterTopic": "orders-dlq"}, "routes": [
-			{"topic": "orders", "endpoint": "ep"},
-			{"topic": "customers", "endpoint": "ep2", "deleteDeadLetters": true, "batchSize": 1}]}`,
+		"KAFKA_BROKERS": brokers, "TEMPORAL_ADDRESS": "127.0.0.1:1", "TEMPORAL_NAMESPACE": "connectors",
+		"INBOUND_CONFIG": `{"defaults": {"deadLetterTopic": "orders-dlq", "service": "KafkaMessageReceiver", "operation": "receive"}, "routes": [
+			{"topic": "orders", "endpoint": "ep", "group": "orders-reader"},
+			{"topic": "customers", "endpoint": "ep2", "group": "customers-reader", "deleteDeadLetters": true, "batchSize": 1}]}`,
 	}}
 	_, resp := ct.PostTest(t, h, req)
 	r := ct.CheckTitled(t, resp, "Routes")
 	require.Empty(t, r.Problems)
-	require.Equal(t, `Route 0: topic "orders" to endpoint "ep" (KafkaMessageReceiver/receive), group "nexus-connector-kafka:orders:ep", `+
+	require.Equal(t, `Route 0: topic "orders" to endpoint "ep" (KafkaMessageReceiver/receive), group "orders-reader", `+
 		`start from oldest, batches of up to 100 waiting up to 0s, operations allowed 24h0m0s, inputs up to 2031616 bytes, `+
 		`no rate limit, ordering none, dead letters to "orders-dlq".`, r.Passed[0])
 	require.Contains(t, r.Passed[1], `Route 1: topic "customers" to endpoint "ep2"`)
@@ -199,7 +199,8 @@ func TestTest_InboundRoutes(t *testing.T) {
 	require.Contains(t, strings.Join(r.Passed, "\n"), `found the dead-letter topic "orders-dlq"`)
 	require.Contains(t, strings.Join(r.Passed, "\n"), `found the topic "customers"`)
 
-	req.Values["INBOUND_CONFIG"] = `{"routes": [{"topic": "orders", "endpoint": "ep", "deadLetterTopic": "nowhere"}]}`
+	req.Values["INBOUND_CONFIG"] = `{"routes": [{"topic": "orders", "endpoint": "ep", "group": "orders-reader", ` +
+		`"service": "KafkaMessageReceiver", "operation": "receive", "deadLetterTopic": "nowhere"}]}`
 	_, resp = ct.PostTest(t, h, req)
 	require.Equal(t, []string{`Connect to Kafka at ` + brokers + ` and find the dead-letter topic "nowhere" (create it, or set deleteDeadLetters to true instead): ` +
 		`describe topic "nowhere": UNKNOWN_TOPIC_OR_PARTITION: This server does not host this topic-partition.`},
@@ -242,7 +243,7 @@ func TestTest_Temporal(t *testing.T) {
 	connected := []string{"No Temporal profile file at " + base["TEMPORAL_CONFIG_FILE"] + ": only the TEMPORAL_* variables apply.",
 		"Connected to Temporal at " + server.FrontendHostPort() + ".", `Namespace "connectors" exists.`}
 	outbound := configui.TestRequest{Program: "outbound", Values: map[string]string{
-		"NEXUS_TASK_QUEUE": "kafka-orders", "TEMPORAL_ADDRESS": server.FrontendHostPort(),
+		"NEXUS_TASK_QUEUE": "kafka-orders", "TEMPORAL_ADDRESS": server.FrontendHostPort(), "TEMPORAL_NAMESPACE": "connectors",
 		"TEMPORAL_CONFIG_FILE": base["TEMPORAL_CONFIG_FILE"], // as the page sends every variable it shows
 	}}
 	_, resp := ct.PostTest(t, h, outbound)
@@ -259,9 +260,10 @@ func TestTest_Temporal(t *testing.T) {
 	require.Contains(t, temporal.Passed, `Nexus endpoint "orders-endpoint" targets namespace "connectors" and task queue "kafka-orders".`)
 
 	inbound := configui.TestRequest{Program: "inbound", Values: map[string]string{
-		"KAFKA_BROKERS": "127.0.0.1:1", "TEMPORAL_ADDRESS": server.FrontendHostPort(),
+		"KAFKA_BROKERS": "127.0.0.1:1", "TEMPORAL_ADDRESS": server.FrontendHostPort(), "TEMPORAL_NAMESPACE": "connectors",
 		"TEMPORAL_CONFIG_FILE": base["TEMPORAL_CONFIG_FILE"],
-		"INBOUND_CONFIG":       `{"defaults": {"deleteDeadLetters": true}, "routes": [{"topic": "a", "endpoint": "receiver-endpoint"}, {"topic": "b", "endpoint": "other-endpoint"}]}`,
+		"INBOUND_CONFIG": `{"defaults": {"deleteDeadLetters": true, "service": "KafkaMessageReceiver", "operation": "receive"}, "routes": [` +
+			`{"topic": "a", "endpoint": "receiver-endpoint", "group": "a-reader"}, {"topic": "b", "endpoint": "other-endpoint", "group": "b-reader"}]}`,
 	}}
 	_, resp = ct.PostTest(t, h, inbound)
 	require.Equal(t, connected, ct.CheckTitled(t, resp, "Temporal").Passed)
@@ -301,8 +303,9 @@ func TestTest_InternalDeadLetterTopic(t *testing.T) {
 	require.NoError(t, err)
 
 	_, resp := ct.PostTest(t, configui.NewServer(pageTitle, ct.BaseEnv(t, nil), programs), configui.TestRequest{Program: "inbound", Values: map[string]string{
-		"KAFKA_BROKERS": brokers, "TEMPORAL_ADDRESS": "127.0.0.1:1",
-		"INBOUND_CONFIG": `{"routes": [{"topic": "orders", "endpoint": "ep", "deadLetterTopic": "internal-dlq"}]}`,
+		"KAFKA_BROKERS": brokers, "TEMPORAL_ADDRESS": "127.0.0.1:1", "TEMPORAL_NAMESPACE": "connectors",
+		"INBOUND_CONFIG": `{"routes": [{"topic": "orders", "endpoint": "ep", "group": "orders-reader", ` +
+			`"service": "KafkaMessageReceiver", "operation": "receive", "deadLetterTopic": "internal-dlq"}]}`,
 	}})
 	require.Contains(t, ct.CheckTitled(t, resp, "Routes").Problems, `The topic "internal-dlq" is a topic Kafka keeps for itself (internal); choose another topic.`)
 }

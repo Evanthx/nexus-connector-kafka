@@ -531,8 +531,9 @@ func TestIdentify(t *testing.T) {
 // value unsets a variable.
 func inboundEnv(vars settings.Map) settings.Map {
 	env := settings.Map{
-		"KAFKA_BROKERS":  "localhost:9092",
-		"INBOUND_CONFIG": `{"routes": [{"topic": "events", "endpoint": "ep", "deadLetterTopic": "events-dlq"}]}`,
+		"KAFKA_BROKERS": "localhost:9092",
+		"INBOUND_CONFIG": `{"routes": [{"topic": "events", "endpoint": "ep", "group": "events-reader", ` +
+			`"service": "KafkaMessageReceiver", "operation": "receive", "deadLetterTopic": "events-dlq"}]}`,
 	}
 	for k, v := range vars {
 		if v == "" {
@@ -550,12 +551,13 @@ func TestConfigFrom(t *testing.T) {
 	require.Len(t, cfg.routes, 1)
 	r := cfg.routes[0]
 	require.Equal(t, "events", r.Topic)
-	require.Equal(t, "nexus-connector-kafka:events:ep", r.Group)
+	require.Equal(t, "events-reader", r.Group)
 	require.Equal(t, "ep", r.Endpoint)
 	require.Equal(t, "events-dlq", r.DeadLetterTopic)
 	require.Equal(t, 100, r.BatchSize)
 	require.Equal(t, 24*time.Hour, r.OperationTimeout)
 	require.Equal(t, kafkaapi.KafkaMessageReceiver.ServiceName, r.Service)
+	require.Equal(t, kafkaapi.KafkaMessageReceiver.Receive.Name(), r.Operation)
 	require.Equal(t, setup.DefaultMaxInputBytes, r.MaxInputBytes)
 	require.Equal(t, "INBOUND_CONFIG", cfg.source)
 	require.Equal(t, 5*time.Minute, cfg.statusInterval)
@@ -572,8 +574,8 @@ func TestConfigFrom(t *testing.T) {
 func TestReport(t *testing.T) {
 	env := inboundEnv(settings.Map{
 		"KAFKA_USERNAME": "connector", "KAFKA_PASSWORD": "secret-password",
-		"INBOUND_CONFIG": `{"defaults": {"batchSize": 10}, "routes": [
-			{"topic": "events", "endpoint": "ep", "deadLetterTopic": "events-dlq"},
+		"INBOUND_CONFIG": `{"defaults": {"batchSize": 10, "service": "KafkaMessageReceiver", "operation": "receive"}, "routes": [
+			{"topic": "events", "endpoint": "ep", "group": "eg", "deadLetterTopic": "events-dlq"},
 			{"topic": "orders", "endpoint": "op", "group": "og", "deleteDeadLetters": true, "batchSize": 1}]}`,
 	})
 	cfg, err := configFrom(env)
@@ -587,8 +589,10 @@ func TestReport(t *testing.T) {
 	require.Regexp(t, `batchSize +10 \(from defaults\)`, report)
 	require.Regexp(t, `batchSize +1\n`, report)
 	require.Regexp(t, `startFrom +oldest \(default\)`, report)
-	require.Regexp(t, `group +nexus-connector-kafka:events:ep \(derived from topic and endpoint\)`, report)
+	require.Regexp(t, `group +eg\n`, report)
 	require.Regexp(t, `group +og\n`, report)
+	require.Regexp(t, `service +KafkaMessageReceiver \(from defaults\)`, report)
+	require.Regexp(t, `operation +receive \(from defaults\)`, report)
 	require.Contains(t, report, `Topic "events": Send messages that can't be delivered to the topic "events-dlq".`)
 	require.Contains(t, report, `Topic "orders": Delete messages that can't be delivered`)
 	require.Contains(t, report, `Topic "events": After a crash or a rebalance, a message can be delivered twice`)

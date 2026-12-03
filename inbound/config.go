@@ -95,11 +95,7 @@ func routeSection(i int, r setup.Route) report.Section {
 		case setup.FromDefaults:
 			v += " (from defaults)"
 		default:
-			if f.Name == "group" {
-				v += " (derived from topic and endpoint)"
-			} else {
-				v += " (default)"
-			}
+			v += " (default)"
 		}
 		s.Settings = append(s.Settings, report.Setting{Name: f.Name, Value: v})
 	}

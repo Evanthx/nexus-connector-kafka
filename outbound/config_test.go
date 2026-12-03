@@ -17,11 +17,7 @@ func kafkaEnv(vars settings.Map) settings.Map {
 }
 
 func TestConfigFrom(t *testing.T) {
-	_, s, err := configFrom(kafkaEnv(nil))
-	require.NoError(t, err)
-	require.Equal(t, config{topics: []string{"orders", "billing"}, taskQueue: defaultTaskQueue}, s, "the defaults")
-
-	_, s, err = configFrom(kafkaEnv(settings.Map{"NEXUS_TASK_QUEUE": "nexus-connector-kafka-orders"}))
+	_, s, err := configFrom(kafkaEnv(settings.Map{"NEXUS_TASK_QUEUE": "nexus-connector-kafka-orders"}))
 	require.NoError(t, err)
 	require.Equal(t, "nexus-connector-kafka-orders", s.taskQueue)
 }
@@ -30,7 +26,14 @@ func TestConfigFrom(t *testing.T) {
 func TestConfigFrom_ReportsEveryInvalidValue(t *testing.T) {
 	_, _, err := configFrom(settings.Map{})
 	require.EqualError(t, err, "set KAFKA_BROKERS: the Kafka brokers, as comma-separated host:port\n"+
-		"set KAFKA_TOPICS: the topics callers may write to, comma-separated")
+		"set KAFKA_TOPICS: the topics callers may write to, comma-separated\n"+
+		"set NEXUS_TASK_QUEUE: the task queue the Outbound Connector's Nexus endpoint targets")
+}
+
+// The task queue has no default: unset, the Outbound Connector won't start.
+func TestConfigFrom_TaskQueueRequired(t *testing.T) {
+	_, _, err := configFrom(kafkaEnv(nil))
+	require.EqualError(t, err, "set NEXUS_TASK_QUEUE: the task queue the Outbound Connector's Nexus endpoint targets")
 }
 
 // The startup report says where to point the endpoint, and never shows the password.
@@ -50,22 +53,16 @@ func TestReport(t *testing.T) {
 	require.Regexp(t, `KAFKA_TOPICS +orders,billing\n`, report)
 	require.Contains(t, report, `for the topics "orders", "billing"`)
 	require.NotContains(t, report, "KAFKA_START_FROM", "only the Inbound Connector reads it")
-
-	env = kafkaEnv(nil)
-	cfg, s, err = configFrom(env)
-	require.NoError(t, err)
-	report = s.report(env, cfg, client.Options{Namespace: "connectors", HostPort: "localhost:7233"})
-	require.Regexp(t, `NEXUS_TASK_QUEUE +nexus-connector-kafka \(default\)`, report)
 }
 
 // KAFKA_TOPICS is exact names: an empty entry, a duplicate, or a name Kafka doesn't allow is an
 // error, each reported. A name starting with _ is allowed.
 func TestConfigFrom_Topics(t *testing.T) {
-	_, s, err := configFrom(kafkaEnv(settings.Map{"KAFKA_TOPICS": "_private, orders"}))
+	_, s, err := configFrom(kafkaEnv(settings.Map{"KAFKA_TOPICS": "_private, orders", "NEXUS_TASK_QUEUE": "q"}))
 	require.NoError(t, err)
 	require.Equal(t, []string{"_private", "orders"}, s.topics)
 
-	_, _, err = configFrom(kafkaEnv(settings.Map{"KAFKA_TOPICS": "orders,,billing,orders,bad*name,.."}))
+	_, _, err = configFrom(kafkaEnv(settings.Map{"KAFKA_TOPICS": "orders,,billing,orders,bad*name,..", "NEXUS_TASK_QUEUE": "q"}))
 	require.EqualError(t, err, "KAFKA_TOPICS: entry 2 is empty; remove the extra comma\n"+
 		`KAFKA_TOPICS lists "orders" twice`+"\n"+
 		`KAFKA_TOPICS: topic name "bad*name" has characters Kafka doesn't allow: use letters, digits, '.', '_' and '-'`+"\n"+

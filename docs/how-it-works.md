@@ -68,8 +68,8 @@ missing, retries without holding up the others. A route that fails for good (its
 closing) stops every route: each leaves its consumer group and the process exits with the error.
 The process starts no route until Kafka has every route's topic and dead-letter topic.
 
-Each route is a live member of its consumer group (the route's `group`, or
-`nexus-connector-kafka:<topic>:<endpoint>`). Kafka splits the topic's partitions among the group's
+Each route is a live member of its consumer group (the route's `group`, which every route must
+set: there is no default, so a missing one can't silently share another deployment's group). Kafka splits the topic's partitions among the group's
 members, so running more Inbound Connectors with the same routes spreads the load, up to one per
 partition. When one stops, Kafka gives its partitions to the others. Every process runs every
 route; to give a busy topic processes of its own, run it in a separate deployment.
@@ -183,7 +183,8 @@ Outbound Connectors, each with its own `KAFKA_TOPICS`, `NEXUS_TASK_QUEUE` and en
 listed topic must exist at startup, and topics Kafka marks internal are refused. A listed topic
 deleted later makes its writes fail as retryable, like any other outage, until the caller's timeout.
 
-**One task queue.** The endpoint targets `NEXUS_TASK_QUEUE` (`nexus-connector-kafka` by default).
+**One task queue.** The endpoint targets `NEXUS_TASK_QUEUE`, such as `nexus-connector-kafka`. It
+has no default, so a missing setting can't silently share another Outbound Connector's queue.
 One worker on it serves the Nexus service. There is no activity or workflow behind it.
 
 **`write(topic, messages)`** writes messages to the topic in order and waits for Kafka to acknowledge them. Each

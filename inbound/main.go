@@ -5,8 +5,8 @@
 //
 // Settings come from the environment: every variable it reads is listed in setup.Inbound, and the
 // routes are JSON in INBOUND_CONFIG or INBOUND_CONFIG_FILE (setup.RouteFields). It connects to
-// Temporal with the standard TEMPORAL_* variables and the temporal CLI's profile file; the
-// namespace defaults to connectors.
+// Temporal with the standard TEMPORAL_* variables and the temporal CLI's profile file; one of
+// them must set the namespace, and each route its group, service and operation: none has a default.
 package main
 
 import (

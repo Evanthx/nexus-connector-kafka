@@ -45,7 +45,7 @@ var (
 		{Name: "HTTPS_PROXY", Help: "The proxy.", Default: "none", External: "gRPC", Aliases: []string{"https_proxy"}, Mask: settings.MaskURLPassword},
 		{Name: "NO_PROXY", Help: "No proxy for these.", Default: "none", External: "gRPC", Aliases: []string{"no_proxy"}},
 	}}
-	temporal = settings.Temporal{Namespace: temporalclient.DefaultNamespace, NamespaceHelp: "The namespace."}.Section()
+	temporal = settings.Temporal{NamespaceHelp: "The namespace."}.Section()
 
 	outbound = &settings.Program{ID: "outbound", Name: "Outbound Connector", Command: "go run ./outbound", Sections: []*settings.Section{
 		{Title: "Outbound Connector", Variables: []*settings.Variable{token.Variable, size.Variable}}, temporal, network,

@@ -55,7 +55,8 @@ The routes are JSON, in `INBOUND_CONFIG` or in a file named by `INBOUND_CONFIG_F
 [Inbound routes](#inbound-routes). The smallest has one route:
 
 ```json
-{"routes": [{"topic": "orders", "endpoint": "orders-receiver", "deadLetterTopic": "orders-dlq"}]}
+{"routes": [{"topic": "orders", "endpoint": "orders-receiver", "group": "orders-reader",
+  "service": "KafkaMessageReceiver", "operation": "receive", "deadLetterTopic": "orders-dlq"}]}
 ```
 
 | Variable | Set it to |
@@ -64,7 +65,7 @@ The routes are JSON, in `INBOUND_CONFIG` or in a file named by `INBOUND_CONFIG_F
 | `KAFKA_USERNAME`, `KAFKA_PASSWORD` | Your Kafka username and password, if your Kafka needs a login. See [Connecting to Kafka](#connecting-to-kafka). |
 | `KAFKA_TLS` | `true` if your Kafka needs encrypted connections, as hosted Kafka services do. |
 | `INBOUND_CONFIG` or `INBOUND_CONFIG_FILE` | The routes, as JSON, or the path of a file holding them. Exactly one. |
-| `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE` | Your Temporal server and namespace (default `connectors`), plus `TEMPORAL_API_KEY` for Temporal Cloud. The namespace needs standalone Nexus operations. |
+| `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE` | Your Temporal server and namespace, such as `connectors` (required: no default), plus `TEMPORAL_API_KEY` for Temporal Cloud. The namespace needs standalone Nexus operations. |
 
 To work them out and test them in a browser first, use the
 [setup page](#work-out-your-settings-in-a-browser). Every variable the Inbound Connector reads is in
@@ -73,6 +74,7 @@ To work them out and test them in a browser first, use the
 Then run:
 
 ```bash
+export TEMPORAL_NAMESPACE=connectors
 go run ./inbound
 # or build first: go build -o bin/ ./inbound && ./bin/inbound
 ```
@@ -83,8 +85,8 @@ left, and the process exits with an error, for your process manager to restart. 
 takes a restart.
 
 Scale out by running more Inbound Connectors with the same routes, up to one per partition of the
-busiest topic. Every process runs every route; Inbound Connectors with the same route (topic and
-endpoint, or `group`) share its consumer group. To give a busy topic processes of its own, run it
+busiest topic. Every process runs every route; Inbound Connectors with the same routes share each
+route's consumer group (its `group`). To give a busy topic processes of its own, run it
 in a separate deployment with its own routes.
 
 ## Run the Outbound Connector
@@ -101,8 +103,8 @@ Inbound Connector.
 | `KAFKA_TOPICS` | The topics callers may write to, comma-separated exact names. A write to any other topic is `Rejected` and writes nothing. |
 | `KAFKA_USERNAME`, `KAFKA_PASSWORD` | Your Kafka username and password, if your Kafka needs a login. See [Connecting to Kafka](#connecting-to-kafka). |
 | `KAFKA_TLS` | `true` if your Kafka needs encrypted connections, as hosted Kafka services do. |
-| `NEXUS_TASK_QUEUE` | The task queue to serve (default `nexus-connector-kafka`). Give each Outbound Connector in a namespace its own. |
-| `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE` | Your Temporal server and namespace (default `connectors`), plus `TEMPORAL_API_KEY` for Temporal Cloud. The Outbound Connector needs no special server feature. |
+| `NEXUS_TASK_QUEUE` | The task queue to serve, such as `nexus-connector-kafka` (required: no default). Give each Outbound Connector in a namespace its own. |
+| `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE` | Your Temporal server and namespace, such as `connectors` (required: no default), plus `TEMPORAL_API_KEY` for Temporal Cloud. The Outbound Connector needs no special server feature. |
 
 Everyone who can call the endpoint can write to every topic on the list. For callers with
 different access, run separate Outbound Connectors, each with its own `KAFKA_TOPICS` and
@@ -116,6 +118,7 @@ page](#work-out-your-settings-in-a-browser). Every variable the Outbound Connect
 Then run:
 
 ```bash
+export TEMPORAL_NAMESPACE=connectors NEXUS_TASK_QUEUE=nexus-connector-kafka
 go run ./outbound
 # or build first: go build -o bin/ ./outbound && ./bin/outbound
 ```
@@ -230,12 +233,15 @@ namespace's gRPC endpoint, `TEMPORAL_NAMESPACE` to your namespace name, and `TEM
 to an API key. The CLI's profile file and the other `TEMPORAL_*` variables in the
 [Temporal tables](#environment-variables) also work.
 
-The namespace defaults to `connectors`. To use another, including `default`, set
-`TEMPORAL_NAMESPACE` or the profile file's `namespace`; the variable wins if both are set.
+The namespace has no default: set `TEMPORAL_NAMESPACE` or the profile file's `namespace`, or the
+program won't start; the variable wins if both are set. Any name works, including `default`. These
+docs use `connectors`.
 
-All Nexus connectors default to the same `connectors` namespace. They are kept apart by task
-queue: each serves its own (here `NEXUS_TASK_QUEUE`, default `nexus-connector-kafka`). Two
-Outbound Connectors in one namespace, such as one per group of callers, need different `NEXUS_TASK_QUEUE` values.
+Nexus connectors can share a namespace. They are kept apart by task queue: each serves its own
+(here `NEXUS_TASK_QUEUE`, such as `nexus-connector-kafka`, also required). Two Outbound Connectors
+in one namespace, such as one per group of callers, need different `NEXUS_TASK_QUEUE` values.
+Neither has a default, so a missing setting can't silently send work to another deployment's
+namespace or share its task queue.
 
 The Inbound Connector's namespace needs **standalone Nexus operations**. Confirm with Temporal
 that they are enabled for your namespace before running it. The Outbound Connector needs no special
@@ -249,20 +255,22 @@ and to mount from a secret or config map; the variable is handy for a one-off.
 
 The JSON has a `defaults` section, then `routes`, one per topic. A route takes each setting from
 itself, else from `defaults`, else from the built-in default in the table below. `topic`,
-`endpoint` and `group` go on each route, never in `defaults`. An empty string (`""`) or `null` is the same as
+`endpoint` and `group` go on each route, never in `defaults`. `service` and `operation` have no
+built-in default: set them on each route or in `defaults`. An empty string (`""`) or `null` is the same as
 leaving the field out. A route that sets `deadLetterTopic` or `deleteDeadLetters` replaces the other
 from `defaults`, so one route can delete its dead letters while the rest send them to a topic.
 Parsing is strict: an unknown key, or a value of the wrong type, is an error, and every problem is
 reported at once, each naming its route (`routes[1] (customers): ...`). Durations are strings, such
 as `"1s"` or `"24h"`.
 
-**Consumer groups.** A route without `group` joins `nexus-connector-kafka:<topic>:<endpoint>`. So
-Inbound Connectors delivering the same topic to the same endpoint share a group and split its
-partitions, and any other pair is kept apart. A `group` is used as it is. No two routes may end up
-with the same group, and no topic may be in two routes.
+**Consumer groups.** Every route sets its `group`, used as it is; there is no default, so a
+missing setting can't silently share a consumer group with another deployment. Inbound Connectors
+with the same route and group share the group and split its partitions. No two routes may have the
+same group, and no topic may be in two routes.
 
 This example is also the setup page's **Insert example**: `defaults` lists every field that can
-have a default, with its built-in value; the first route has only what can't come from `defaults`;
+have a default, with its built-in value (`service` and `operation`, which have none, name the
+contract's); the first route has only what can't come from `defaults`;
 the second sets every field, clearing the default dead-letter topic so that `deleteDeadLetters` can
 be on.
 
@@ -282,7 +290,7 @@ be on.
     "ordering": "none"
   },
   "routes": [
-    { "topic": "orders", "endpoint": "orders-receiver" },
+    { "topic": "orders", "endpoint": "orders-receiver", "group": "orders-reader" },
     {
       "topic": "customers",
       "endpoint": "customers-receiver",
@@ -310,9 +318,9 @@ The fields (generated from `setup/routes.go` with `make docs`):
 |---|---|---|---|
 | `topic` | no: on each route | required | The topic to stream. Each topic is in one route only. |
 | `endpoint` | no: on each route | required | The Nexus endpoint the route delivers batches to. It routes to the receiver you implement, `KafkaMessageReceiver.receive`. |
-| `group` | no: on each route | `nexus-connector-kafka:<topic>:<endpoint>` | The consumer group the route joins, used as is. Inbound Connectors with the same group share the topic's partitions. Don't share it with any other consumer; no two routes may use the same group. |
-| `service` | yes | `KafkaMessageReceiver` | The Nexus service the receiver serves. |
-| `operation` | yes | `receive` | The operation started for each batch. |
+| `group` | no: on each route | required | The consumer group the route joins, used as is. Inbound Connectors with the same group share the topic's partitions. Don't share it with any other consumer, or with an Inbound Connector in another environment; no two routes may use the same group. |
+| `service` | yes | required | The Nexus service the receiver serves, such as `KafkaMessageReceiver`, the contract's name. Set it on the route or in `defaults`. |
+| `operation` | yes | required | The operation started for each batch, such as `receive`, the contract's name. Set it on the route or in `defaults`. |
 | `startFrom` | yes | `oldest` | Where a consumer group with no committed offset starts reading a partition: `oldest`, every message still in the topic, or `newest`, only messages written from then on. See [How it works](how-it-works.md#where-reading-starts). |
 | `deadLetterTopic` | yes | none | An existing topic, not one any route streams, for messages too large to deliver. Set this or `deleteDeadLetters`, not both. On a route, either one replaces the other from `defaults`. |
 | `deleteDeadLetters` | yes | `false` | `true` to log and skip messages too large to deliver, instead of writing them to `deadLetterTopic`. |
@@ -363,7 +371,7 @@ gRPC headers sent with every call to Temporal: `TEMPORAL_GRPC_META_<NAME>` sends
 | Variable | Required | Default | Meaning |
 |---|---|---|---|
 | `TEMPORAL_ADDRESS` |  | localhost:7233 | The Temporal frontend's `host:port`; for Temporal Cloud, the namespace's gRPC endpoint. The Temporal SDK's `envconfig` reads this and every variable below as the `temporal` CLI does: each one that is set overrides the profile file's value. See [Connecting to Temporal Cloud](#connecting-to-temporal-cloud). |
-| `TEMPORAL_NAMESPACE` |  | connectors | The namespace the program runs in. The Inbound Connector needs standalone Nexus operations enabled in it; the Outbound Connector needs nothing extra. All connectors default to `connectors` and are kept apart by task queue. |
+| `TEMPORAL_NAMESPACE` | unless the profile file sets it |  | The namespace the program runs in. The Inbound Connector needs standalone Nexus operations enabled in it; the Outbound Connector needs nothing extra. There is no default: the program won't start unless this or the profile file sets it. |
 | `TEMPORAL_API_KEY` (secret) |  | none | An API key, for a Temporal Cloud namespace that uses API key authentication. Turns on TLS unless `TEMPORAL_TLS` is `false`. |
 | `TEMPORAL_PROFILE` |  | default | The profile to read from the profile file. If it is set and the file has no such profile, the program can't connect; `default` may be missing. |
 | `TEMPORAL_CONFIG_FILE` |  | temporalio/temporal.toml in the user's config directory | The profile file, which `temporal config set` writes. A missing file is fine: only the variables apply. The user's config directory is `~/.config` on Linux (or `$XDG_CONFIG_HOME`) and `~/Library/Application Support` on macOS. |
@@ -409,7 +417,7 @@ gRPC headers sent with every call to Temporal: `TEMPORAL_GRPC_META_<NAME>` sends
 | Variable | Required | Default | Meaning |
 |---|---|---|---|
 | `KAFKA_TOPICS` | yes |  | The topics callers may write to, as a comma-separated list of exact names, such as `orders,billing`. A write names its topic; one not on this list is refused (`Rejected`) and nothing is written. Every topic must exist when the Outbound Connector starts. Topics Kafka marks internal are refused. |
-| `NEXUS_TASK_QUEUE` |  | nexus-connector-kafka | The task queue the Outbound Connector's Nexus endpoint targets. Give each Outbound Connector in a namespace its own. |
+| `NEXUS_TASK_QUEUE` | yes |  | The task queue the Outbound Connector polls and its Nexus endpoint targets, such as `nexus-connector-kafka`. There is no default. Give each Outbound Connector in a namespace its own. |
 
 ### Temporal
 
@@ -418,7 +426,7 @@ gRPC headers sent with every call to Temporal: `TEMPORAL_GRPC_META_<NAME>` sends
 | Variable | Required | Default | Meaning |
 |---|---|---|---|
 | `TEMPORAL_ADDRESS` |  | localhost:7233 | The Temporal frontend's `host:port`; for Temporal Cloud, the namespace's gRPC endpoint. The Temporal SDK's `envconfig` reads this and every variable below as the `temporal` CLI does: each one that is set overrides the profile file's value. See [Connecting to Temporal Cloud](#connecting-to-temporal-cloud). |
-| `TEMPORAL_NAMESPACE` |  | connectors | The namespace the program runs in. The Inbound Connector needs standalone Nexus operations enabled in it; the Outbound Connector needs nothing extra. All connectors default to `connectors` and are kept apart by task queue. |
+| `TEMPORAL_NAMESPACE` | unless the profile file sets it |  | The namespace the program runs in. The Inbound Connector needs standalone Nexus operations enabled in it; the Outbound Connector needs nothing extra. There is no default: the program won't start unless this or the profile file sets it. |
 | `TEMPORAL_API_KEY` (secret) |  | none | An API key, for a Temporal Cloud namespace that uses API key authentication. Turns on TLS unless `TEMPORAL_TLS` is `false`. |
 | `TEMPORAL_PROFILE` |  | default | The profile to read from the profile file. If it is set and the file has no such profile, the program can't connect; `default` may be missing. |
 | `TEMPORAL_CONFIG_FILE` |  | temporalio/temporal.toml in the user's config directory | The profile file, which `temporal config set` writes. A missing file is fine: only the variables apply. The user's config directory is `~/.config` on Linux (or `$XDG_CONFIG_HOME`) and `~/Library/Application Support` on macOS. |

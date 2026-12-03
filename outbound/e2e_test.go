@@ -52,11 +52,15 @@ func newHarness(t *testing.T) harness {
 	return harness{kafkaCfg: kafkaCfg, connector: connector, test: test}
 }
 
+// testTaskQueue is the Outbound Connector's task queue in these tests. NEXUS_TASK_QUEUE has no
+// default.
+const testTaskQueue = "nexus-connector-kafka"
+
 // start is newHarness serving the customers and orders topics through Endpoint.
 func start(t *testing.T) harness {
 	t.Helper()
 	h := newHarness(t)
-	h.serve(t, nexuscaller.Endpoint, defaultTaskQueue, h.kafkaCfg)
+	h.serve(t, nexuscaller.Endpoint, testTaskQueue, h.kafkaCfg)
 	return h
 }
 
@@ -149,7 +153,7 @@ func TestEndToEnd_Write(t *testing.T) {
 func TestEndToEnd_Rejected(t *testing.T) {
 	h := newHarness(t)
 	cfg, refused := testenv.Refusing(t, func(int32) bool { return true }, kerr.TopicAuthorizationFailed)
-	h.serve(t, nexuscaller.Endpoint, defaultTaskQueue, cfg)
+	h.serve(t, nexuscaller.Endpoint, testTaskQueue, cfg)
 
 	in := kafkaapi.WriteInput{Topic: testenv.Topic, Messages: []kafkaapi.Message{{Value: []byte("m")}}}
 	run, err := h.test.ExecuteWorkflow(context.Background(), client.StartWorkflowOptions{TaskQueue: nexuscaller.TaskQueue},
@@ -167,7 +171,7 @@ func TestEndToEnd_Rejected(t *testing.T) {
 func TestEndToEnd_PartlyRejected(t *testing.T) {
 	h := newHarness(t)
 	cfg, _ := testenv.Refusing(t, func(p int32) bool { return p == 1 }, kerr.MessageTooLarge)
-	h.serve(t, nexuscaller.Endpoint, defaultTaskQueue, cfg)
+	h.serve(t, nexuscaller.Endpoint, testTaskQueue, cfg)
 
 	const n = 30
 	in := kafkaapi.WriteInput{Topic: testenv.Topic}
@@ -204,7 +208,7 @@ func TestEndToEnd_PartlyRejected(t *testing.T) {
 func TestEndToEnd_PartlyWritten(t *testing.T) {
 	h := newHarness(t)
 	cfg, refused := testenv.Refusing(t, func(p int32) bool { return p == 1 }, kerr.NotEnoughReplicas)
-	h.serve(t, nexuscaller.Endpoint, defaultTaskQueue, cfg)
+	h.serve(t, nexuscaller.Endpoint, testTaskQueue, cfg)
 
 	const n = 30
 	in := kafkaapi.WriteInput{Topic: testenv.Topic}
@@ -254,7 +258,7 @@ func TestEndToEnd_RetriedUntilCallerTimeout(t *testing.T) {
 	h := newHarness(t)
 	unreachable := h.kafkaCfg
 	unreachable.Brokers = []string{"127.0.0.1:1"} // nothing listens on port 1
-	h.serve(t, nexuscaller.Endpoint, defaultTaskQueue, unreachable)
+	h.serve(t, nexuscaller.Endpoint, testTaskQueue, unreachable)
 
 	in := kafkaapi.WriteInput{Topic: testenv.Topic, Messages: []kafkaapi.Message{{Value: []byte("m")}}}
 	run, err := h.test.ExecuteWorkflow(context.Background(), client.StartWorkflowOptions{TaskQueue: nexuscaller.TaskQueue},
@@ -321,8 +325,10 @@ func TestEndToEnd_EncryptedWrite(t *testing.T) {
 
 	// The Outbound Connector, with the codec server set as it would be in its environment.
 	// Built as the program builds them (temporalclient.Options), so the test fails if that stops
-	// applying the codec. The namespace is the default, testenv.ConnectorNamespace.
-	opts, err := temporalclient.Options(codectest.Server(t))
+	// applying the codec.
+	env := codectest.Server(t)
+	env["TEMPORAL_NAMESPACE"] = testenv.ConnectorNamespace
+	opts, err := temporalclient.Options(env)
 	require.NoError(t, err)
 	encryptedConnector, err := client.NewClientFromExisting(connector, opts)
 	require.NoError(t, err)

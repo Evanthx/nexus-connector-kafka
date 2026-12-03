@@ -239,8 +239,10 @@ func TestEndToEnd_EncryptedDelivery(t *testing.T) {
 
 	// The Inbound Connector's client, with the codec server set as it would be in its environment.
 	// Built as the program builds them (temporalclient.Options), so the test fails if that stops
-	// applying the codec. The namespace is the default, testenv.ConnectorNamespace.
-	opts, err := temporalclient.Options(codectest.Server(t))
+	// applying the codec.
+	env := codectest.Server(t)
+	env["TEMPORAL_NAMESPACE"] = testenv.ConnectorNamespace
+	opts, err := temporalclient.Options(env)
 	require.NoError(t, err)
 	encrypted, err := client.NewClientFromExisting(connector, opts)
 	require.NoError(t, err)

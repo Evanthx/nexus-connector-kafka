@@ -12,4 +12,5 @@ test/kafka/scripts/seed.sh
 test/kafka/scripts/produce.sh "Last message, written $(date '+%Y-%m-%d %H:%M:%S')"
 
 set -a; source test/kafka/.env; set +a
+export TEMPORAL_NAMESPACE=connectors NEXUS_TASK_QUEUE=nexus-connector-kafka # no defaults: the demo's values
 exec make configui
