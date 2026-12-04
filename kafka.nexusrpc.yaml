@@ -24,43 +24,11 @@ services:
         fqn: receive
         description: "Receive one message from the topic."
         input:
-          $ref: "#/$defs/Record"
+          $ref: "#/$defs/ReceiveInput"
         output:
           $ref: "#/$defs/ReceiveOutput"
 
 $defs:
-  Record:
-    type: object
-    description: "A message read from Kafka."
-    properties:
-      topic:
-        type: string
-      partition:
-        type: integer
-      offset:
-        type: integer
-        description: "Together with topic and partition, identifies the message"
-      timestamp:
-        type: string
-        description: "When the message was written, in RFC 3339 format"
-      key:
-        type: string
-        contentEncoding: base64
-        description: "Message key; absent if the message has none"
-      value:
-        type: string
-        contentEncoding: base64
-        description: "Message value; empty for a tombstone"
-      tombstone:
-        type: boolean
-        description: "True if the message has no value at all (null in Kafka), as when it deletes its key from a compacted topic. An empty value is not a tombstone"
-      headers:
-        type: array
-        items:
-          $ref: "#/$defs/Header"
-    required: [topic, partition, offset, timestamp, value, tombstone]
-    additionalProperties: false
-
   Header:
     type: object
     properties:
@@ -103,6 +71,16 @@ $defs:
       offset:
         type: integer
     required: [partition, offset]
+    additionalProperties: false
+
+  ReceiveInput:
+    type: object
+    description: "One message read from Kafka: only its value. Messages whose value is not valid UTF-8 are not delivered; they go to the dead-letter topic."
+    properties:
+      value:
+        type: string
+        description: "The message's value as text; empty for a null (tombstone) or empty value"
+    required: [value]
     additionalProperties: false
 
   ReceiveOutput:

@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 
-	"github.com/temporalio/nexus-connector-kafka/generated/kafkaapi"
 	"github.com/temporalio/nexus-connector-kafka/kafka"
 )
 
@@ -44,6 +43,6 @@ func sourceKey(id kafka.TopicIdentity, topic, group string) string {
 // operationID identifies the operation for rec: its source (see sourceKey), partition and offset.
 // A message delivered again gets the same ID, so it matches the operation already started and is
 // never delivered to two operations.
-func operationID(source string, rec kafkaapi.Record) string {
+func operationID(source string, rec kafka.Record) string {
 	return fmt.Sprintf("kafka-%s-%d-%d", source, rec.Partition, rec.Offset)
 }

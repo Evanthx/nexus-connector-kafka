@@ -191,7 +191,7 @@ func TestTest_InboundRoutes(t *testing.T) {
 	r := ct.CheckTitled(t, resp, "Routes")
 	require.Empty(t, r.Problems)
 	require.Equal(t, `Route 0: topic "orders" to endpoint "ep" (KafkaMessageReceiver/receive), group "orders-reader", `+
-		`start from oldest, one operation per message, operations allowed 24h0m0s, `+
+		`start from oldest, one operation per message (input: {"value": ...}, its value as a string), operations allowed 24h0m0s, `+
 		`dead letters to "orders-dlq".`, r.Passed[0])
 	require.Contains(t, r.Passed[1], `Route 1: topic "customers" to endpoint "ep2"`)
 	require.Contains(t, r.Passed[1], "dead letters deleted")

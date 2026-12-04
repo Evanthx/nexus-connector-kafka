@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/temporalio/nexus-connector-kafka/generated/kafkaapi"
 	"github.com/temporalio/nexus-connector-kafka/kafka"
@@ -119,14 +120,20 @@ func (r *reader) deliverBeforeRebalance(ctx context.Context, msg kafka.Message) 
 	return r.deliver(ctx, source, msg.Record)
 }
 
-// deliver starts the operation for rec. The sender retries until it starts or ctx ends. A message
-// the server refuses as too large goes to the dead-letter topic. It returns an error only if ctx
-// ends first.
-func (r *reader) deliver(ctx context.Context, source string, rec kafkaapi.Record) error {
+// errNotUTF8 is the dead-letter reason for a message whose value can't be sent as a string.
+var errNotUTF8 = errors.New("the message's value is not valid UTF-8, and the operation's input is a string")
+
+// deliver starts the operation for rec, whose input is rec's value as a string and nothing else. The sender retries
+// until it starts or ctx ends. A message whose value isn't valid UTF-8, or that the server refuses
+// as too large, goes to the dead-letter topic. It returns an error only if ctx ends first.
+func (r *reader) deliver(ctx context.Context, source string, rec kafka.Record) error {
+	if !utf8.Valid(rec.Value) {
+		return r.deadLetter(ctx, rec, errNotUTF8)
+	}
 	id := operationID(source, rec)
 	err := r.sender.Send(ctx, nexussend.Operation{
 		ID:      id,
-		Input:   rec,
+		Input:   kafkaapi.ReceiveInput{Value: string(rec.Value)},
 		Summary: fmt.Sprintf("Kafka %s/%d/%d", rec.Topic, rec.Partition, rec.Offset),
 	})
 	if errors.Is(err, nexussend.ErrTooLarge) {
@@ -139,7 +146,7 @@ func (r *reader) deliver(ctx context.Context, source string, rec kafkaapi.Record
 // deadLetter writes rec to the dead-letter topic, retrying until it is written or ctx ends: the
 // message is committed once this returns, so it must not be dropped. With deleteDeadLetters, it
 // deletes rec instead: it logs it and returns, so the message is committed and never delivered. It stays in Kafka until retention removes it.
-func (r *reader) deadLetter(ctx context.Context, rec kafkaapi.Record, reason error) error {
+func (r *reader) deadLetter(ctx context.Context, rec kafka.Record, reason error) error {
 	if r.deleteDeadLetters {
 		r.logger.Error("Deleting a message that can't be delivered (deleteDeadLetters)",
 			"partition", rec.Partition, "offset", rec.Offset, "reason", reason)

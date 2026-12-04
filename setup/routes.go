@@ -77,7 +77,7 @@ var RouteFields = []RouteField{
 	{
 		Name: "endpoint", RouteOnly: true, Default: "required",
 		Help: "The Nexus endpoint the route delivers messages to, one operation per message. It routes to the receiver you implement, " +
-			"`KafkaMessageReceiver.receive`.",
+			"`KafkaMessageReceiver.receive`, whose input is `{\"value\": ...}`, the message's value as a string and nothing else.",
 		set: text(func(r *Route, v string) { r.Endpoint = v }),
 	},
 	{
@@ -95,8 +95,8 @@ var RouteFields = []RouteField{
 	},
 	{
 		Name: "operation", Default: "required",
-		Help: "The operation started for each message, such as `" + kafkaapi.KafkaMessageReceiver.Receive.Name() + "`, the contract's name. " +
-			"Set it on the route or in `defaults`.",
+		Help: "The operation started for each message, such as `" + kafkaapi.KafkaMessageReceiver.Receive.Name() + "`, the contract's name. Its input is `{\"value\": ...}`, the message's value as a string; " +
+			"its output is ignored. Set it on the route or in `defaults`.",
 		set: text(func(r *Route, v string) { r.Operation = v }),
 	},
 	{
@@ -122,13 +122,13 @@ var RouteFields = []RouteField{
 	},
 	{
 		Name: "deadLetterTopic", Default: "none",
-		Help: "An existing topic, not one any route streams, for messages too large to deliver. Set this or " +
+		Help: "An existing topic, not one any route streams, for messages that can't be delivered: a value that isn't valid UTF-8, or one too large for an operation's input. Set this or " +
 			"`deleteDeadLetters`, not both. On a route, either one replaces the other from `defaults`.",
 		set: text(func(r *Route, v string) { r.DeadLetterTopic = v }),
 	},
 	{
 		Name: "deleteDeadLetters", Default: "`false`",
-		Help: "`true` to log and skip messages too large to deliver, instead of writing them to `deadLetterTopic`.",
+		Help: "`true` to log and skip messages that can't be delivered (a value that isn't valid UTF-8, or too large), instead of writing them to `deadLetterTopic`.",
 		set: func(r *Route, raw json.RawMessage) error {
 			var b bool
 			if err := json.Unmarshal(raw, &b); err != nil {

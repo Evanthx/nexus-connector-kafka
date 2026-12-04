@@ -20,7 +20,7 @@ Connector and the Outbound Connector.
 
 | Program | Use it to | How it reaches Temporal |
 |---|---|---|
-| `inbound/` | Move every message from one or more topics into Temporal as it arrives. | For each route (a topic and its endpoint, in JSON), joins a Kafka consumer group and starts one standalone Nexus operation per message, one message at a time, through the route's Nexus endpoint, on a service you implement: `KafkaMessageReceiver.receive`. One-way: it never receives results. |
+| `inbound/` | Move every message from one or more topics into Temporal as it arrives. | For each route (a topic and its endpoint, in JSON), joins a Kafka consumer group and starts one standalone Nexus operation per message, one message at a time, through the route's Nexus endpoint, on a service you implement: `KafkaMessageReceiver.receive`, whose input is `{value}`: the message's value as a string. One-way: it never receives results. |
 | `outbound/` | Let workflows write to Kafka. | Serves `KafkaService.write` as a Nexus operation behind a Nexus endpoint. Workflows call it, naming a topic on its allowlist (`KAFKA_TOPICS`). |
 
 Choose by the user's need. To consume a topic, use the Inbound Connector: the Outbound Connector
@@ -63,15 +63,19 @@ selected Temporal profile file sets beside each `TEMPORAL_*` field.
 ## Run the Inbound Connector
 
 1. **Implement the receiver.** `KafkaMessageReceiver.receive` is a Nexus service the user writes,
-   in any Temporal SDK with Nexus handlers. Its input is one `Record` (`topic`, `partition`,
-   `offset`, `timestamp`, `key`, `value`, `tombstone`, `headers`; schema in `kafka.nexusrpc.yaml`;
-   Go types in `generated/kafkaapi`; bytes are base64 in JSON). Its output is empty. Back it with a workflow,
+   in any Temporal SDK with Nexus handlers. Its input is `ReceiveInput`, an object with one field,
+   `value`: the message's value as a string, and nothing else (no topic, partition, offset, key,
+   headers or timestamp), so the receiver needs to know nothing about Kafka. A null value (tombstone) or empty value arrives as `""`. A value that isn't valid
+   UTF-8 is never sent: it goes to the dead-letter topic with the reason "not valid UTF-8". Its
+   output, `ReceiveOutput`, is empty. Schema in `kafka.nexusrpc.yaml`; Go types in
+   `generated/kafkaapi`. Back it with a workflow,
    so the work is durable and isn't bound by a synchronous handler's deadline (under 10 seconds).
    `test/inboundreceiver/main.go` is a working Go example to copy. One receiver can serve several
-   routes (each record names its `topic`).
+   routes, but it can't tell which topic a message came from.
 2. **Make the receiver idempotent.** Delivery is at least once. A message read again (crash,
-   rebalance, failed commit) gets the same operation ID, so it never starts a second operation,
-   but drop messages already handled using `topic` + `partition` + `offset` all the same.
+   rebalance, failed commit) gets the same operation ID, so it never starts a second operation.
+   Base the receiver's workflow ID on the Nexus request ID, the same on every attempt to start one
+   operation, as the example does.
 3. **Create a Nexus endpoint** per receiver, targeting its namespace and task queue:
 
    ```bash
@@ -100,7 +104,7 @@ selected Temporal profile file sets beside each `TEMPORAL_*` field.
 
    Fields (built-in default): `topic`, `endpoint`, `group` (required, routes only: the consumer
    group, used as is), `service` and `operation` (required, on the route or in `defaults`; the
-   contract's are `KafkaMessageReceiver` and `receive`), `startFrom` (`oldest` or `newest`), `deadLetterTopic`, `deleteDeadLetters`
+   names the docs use are `KafkaMessageReceiver` and `receive`), `startFrom` (`oldest` or `newest`), `deadLetterTopic`, `deleteDeadLetters`
    (`false`), `operationTimeout` (`"24h"`). Strict: unknown keys are errors. `""` or `null` is the same as
    leaving a field out. On a route, `deadLetterTopic` or `deleteDeadLetters` replaces the other
    from `defaults`. No two routes may share a topic or a consumer group. `docs/setup.md#inbound-routes`
@@ -155,8 +159,9 @@ selected Temporal profile file sets beside each `TEMPORAL_*` field.
    retries a failed write until it, and nothing else stops the retries.
 
    The contract once took several messages per operation (`write`'s `messages`, `receive`'s
-   `records`, the `PartlyWritten` error). That wire format is gone: callers and receivers built
-   against it must regenerate from `kafka.nexusrpc.yaml` (`docs/clients.md`).
+   `records`, the `PartlyWritten` error). That wire format is gone: callers built against it must
+   regenerate from `kafka.nexusrpc.yaml` (`docs/clients.md`). `receive` later took a `Record` with
+   the message's Kafka metadata; receivers built against it must regenerate and take `ReceiveInput` (`{value}`).
 
 ## Encryption
 
@@ -176,14 +181,15 @@ encrypted, and the demo (`DEMO_ENCRYPTION_KEY`, `go run ./nexus-connector-shared
 - **Every message costs at least one billable Action.** The Inbound Connector starts one Nexus
   operation per message, and each `write` writes one. There is no rate limit: the Inbound
   Connector sends as fast as it reads.
-- **The Inbound Connector won't dead-letter on outages.** Only messages too large for an
-  operation's input go to the dead-letter topic. Every other error, such as Temporal unreachable or
+- **The Inbound Connector won't dead-letter on outages.** Only messages whose value isn't valid
+  UTF-8, or that are too large for an operation's input, go to the dead-letter topic. Every other error, such as Temporal unreachable or
   an endpoint that doesn't exist, is retried forever, and the stream waits. Read the Inbound
   Connector's log, not the dead-letter topic, to diagnose a stalled stream.
 - **Messages can be processed out of order.** The Inbound Connector never waits for an operation
-  to complete, so two messages from one partition can run at once and finish in either order; a
-  receiver that needs order must restore it from the offsets. There is no ordered mode. Make the
-  receiver idempotent per message (a workflow or activity ID from topic, partition and offset).
+  to complete, so two messages from one partition can run at once and finish in either order. The
+  receiver gets no offsets, so a receiver that needs order needs the messages to carry it (such as
+  a sequence number in the value). There is no ordered mode. Make the receiver idempotent per
+  message (a workflow ID from the Nexus request ID).
 - **An operation is never started twice, even after it fails.** Its message was delivered; the
   failure is handled in Temporal, never by the Inbound Connector running it again or
   dead-lettering it. Don't add a retry or a dead letter for a failed operation. The Inbound
@@ -327,7 +333,8 @@ Needs Go SDK v1.50 or later (the standalone Nexus client).
 ### Rules for changes
 
 - The contract is `kafka.nexusrpc.yaml`. After editing it, run `make generate` and commit
-  `generated/kafkaapi`; never edit generated code by hand. Optional fields become pointers.
+  `generated/kafkaapi`; never edit generated code by hand. Optional fields become pointers. nexgen
+  only accepts object inputs, which is why `receive` takes `ReceiveInput{value}`, not a bare string.
 - `kafka/` has no Temporal imports; keep it that way. It returns sentinel errors
   (`ErrRejected`) that the Outbound Connector maps to an `ApplicationError`. Both programs share it.
 - **A new environment variable goes in the settings file only**: a `settings.Define` with its
@@ -385,7 +392,9 @@ Needs Go SDK v1.50 or later (the standalone Nexus client).
   `Partitions()`.
 - `fetchErrors` logs `ErrDataLoss` and `ErrGroupSession`, which kgo recovers from, rather than
   failing.
-- `Record.tombstone` marks a null value; dead letters keep the null.
+- `Record` (`record.go`) is a message as read, with its topic, partition, offset, key and
+  headers, for operation IDs, dead letters and the setup page. It isn't sent: the Inbound
+  Connector sends only its value. `Record.Tombstone` marks a null value; dead letters keep the null.
 - `GroupMember.Next` polls for one record at a time (`PollRecords(ctx, 1)`) and returns a
   `Message`, or an empty one when a rebalance is waiting.
 - `startOffset` and kgo's `ConsumeResetOffset` implement a route's `startFrom` for the Inbound
@@ -404,12 +413,14 @@ Needs Go SDK v1.50 or later (the standalone Nexus client).
   error cancels the rest, and each reader closes its member (leaving its group) before
   `runReaders` returns.
 - `reader.run` loops: `Next`, then `deliver`, then `Commit`, one message at a time.
-  - `deliver` starts one operation whose input is the message's `Record`, with the summary
-    `Kafka <topic>/<partition>/<offset>`.
+  - `deliver` starts one operation whose input is `ReceiveInput{Value: string(value)}`, with the
+    summary `Kafka <topic>/<partition>/<offset>`. A value that isn't valid UTF-8 goes to
+    `deadLetter` with `errNotUTF8` instead, never sent.
   - `Commit` uses a context that survives shutdown.
 - `reader` sends each operation through a `nexussend.Sender` built by `newSender` in `main.go`:
   `Retrying` around `Nexus`, one per route. There is no rate limit.
-- Only one thing goes to the dead-letter topic: a message whose start the server refuses with an
+- Only two things go to the dead-letter topic: a message whose value isn't valid UTF-8
+  (`errNotUTF8`, checked before sending), and a message whose start the server refuses with an
   `InvalidArgument` saying the input exceeds the size limit (`refusedAsTooLarge`). The check is
   local because gRPC's own too-large error is an internal SDK type. Every other error retries forever, so an outage stalls
   the stream instead of draining it into dead letters. A route's `deleteDeadLetters`
@@ -514,8 +525,8 @@ Needs Go SDK v1.50 or later (the standalone Nexus client).
 - `nexuscaller`: `WriterWorkflow` writes one message to a topic through the Outbound Connector's
   endpoint (`Endpoint`) and returns the `WriteOutput`; the starter's `write` command (`-topic`,
   `-endpoint`, exactly one message) starts it.
-- `inboundreceiver`: the example receiver. `ReceiveWorkflow(ctx, kafkaapi.Record)` logs the
-  message, with workflow ID `kafka-message-<topic>-<partition>-<offset>`.
+- `inboundreceiver`: the example receiver. `ReceiveWorkflow(ctx, kafkaapi.ReceiveInput)` logs the
+  message's value, with workflow ID `kafka-message-<Nexus request ID>`.
 - `nexus-connector-shared/test/encryption`: the demo AES-GCM codec (`DEMO_ENCRYPTION_KEY`) and `codecserver`. The caller and the
   receiver use it in blocks marked `BEGIN ENCRYPTION (optional)` / `END ENCRYPTION (optional)`, plus
   an import marked `ENCRYPTION (optional)`; deleting them leaves working code.

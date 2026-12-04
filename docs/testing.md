@@ -111,7 +111,7 @@ its settings resolved, then the Inbound Connector delivers the 10 seeded custome
 orders, one operation per message. Terminal 2 logs each message:
 
 ```
-INFO  Received message ... WorkflowID kafka-message-customers-0-0 ... topic customers partition 0 offset 0 value seed message 1 of 10
+INFO  Received message ... WorkflowID kafka-message-<Nexus request ID> ... value seed message 1 of 10
 ```
 
 ### 5. Write a message and watch it arrive (terminal 6)

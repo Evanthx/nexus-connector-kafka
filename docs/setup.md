@@ -20,16 +20,18 @@ Nexus operation per message, one message at a time, through the route's Nexus en
 ### 1. Implement the receiver
 
 Implement `KafkaMessageReceiver.receive` — a Nexus service you write, in any Temporal SDK. Its
-input is one `Record`: `topic`, `partition`, `offset`, `timestamp`, `key`, `value`, `tombstone`
-and `headers` (schema in `kafka.nexusrpc.yaml`; Go types in `generated/kafkaapi`; bytes are base64
-in JSON).
-Its output is empty. Back it with a workflow so the work is durable.
+input is `ReceiveInput`, an object with one field, `value`: the message's value as a string, and
+nothing else (no topic, key, headers or offset), so it needs to know nothing about Kafka (schema in
+`kafka.nexusrpc.yaml`; Go types in `generated/kafkaapi`). A null value (tombstone) or an empty one arrives
+as `""`. A message whose value isn't valid UTF-8 is never sent: it goes to the dead-letter topic.
+Its output, `ReceiveOutput`, is empty. Back it with a workflow so the work is durable.
 `test/inboundreceiver/main.go` is a working Go example to copy. One receiver can serve several
-routes (each record names its `topic`), or each route can have its own.
+routes, or each route can have its own; the receiver can't tell which topic a message came from,
+so give routes whose messages need different handling their own receivers.
 
 Make the receiver idempotent. Delivery is at least once: a message read again gets the same
-operation ID, so it never starts a second operation, but drop messages already handled using
-`topic` + `partition` + `offset` all the same.
+operation ID, so it never starts a second operation. Base the workflow ID on the Nexus request ID,
+which is the same on every attempt to start one operation, as the example does.
 
 ### 2. Create the dead-letter topics
 
@@ -310,13 +312,13 @@ The fields (generated from `setup/routes.go` with `make docs`):
 | Field | In `defaults` | Default | Meaning |
 |---|---|---|---|
 | `topic` | no: on each route | required | The topic to stream. Each topic is in one route only. |
-| `endpoint` | no: on each route | required | The Nexus endpoint the route delivers messages to, one operation per message. It routes to the receiver you implement, `KafkaMessageReceiver.receive`. |
+| `endpoint` | no: on each route | required | The Nexus endpoint the route delivers messages to, one operation per message. It routes to the receiver you implement, `KafkaMessageReceiver.receive`, whose input is `{"value": ...}`, the message's value as a string and nothing else. |
 | `group` | no: on each route | required | The consumer group the route joins, used as is. Inbound Connectors with the same group share the topic's partitions. Don't share it with any other consumer, or with an Inbound Connector in another environment; no two routes may use the same group. |
 | `service` | yes | required | The Nexus service the receiver serves, such as `KafkaMessageReceiver`, the contract's name. Set it on the route or in `defaults`. |
-| `operation` | yes | required | The operation started for each message, such as `receive`, the contract's name. Set it on the route or in `defaults`. |
+| `operation` | yes | required | The operation started for each message, such as `receive`, the contract's name. Its input is `{"value": ...}`, the message's value as a string; its output is ignored. Set it on the route or in `defaults`. |
 | `startFrom` | yes | `oldest` | Where a consumer group with no committed offset starts reading a partition: `oldest`, every message still in the topic, or `newest`, only messages written from then on. See [How it works](how-it-works.md#where-reading-starts). |
-| `deadLetterTopic` | yes | none | An existing topic, not one any route streams, for messages too large to deliver. Set this or `deleteDeadLetters`, not both. On a route, either one replaces the other from `defaults`. |
-| `deleteDeadLetters` | yes | `false` | `true` to log and skip messages too large to deliver, instead of writing them to `deadLetterTopic`. |
+| `deadLetterTopic` | yes | none | An existing topic, not one any route streams, for messages that can't be delivered: a value that isn't valid UTF-8, or one too large for an operation's input. Set this or `deleteDeadLetters`, not both. On a route, either one replaces the other from `defaults`. |
+| `deleteDeadLetters` | yes | `false` | `true` to log and skip messages that can't be delivered (a value that isn't valid UTF-8, or too large), instead of writing them to `deadLetterTopic`. |
 | `operationTimeout` | yes | `"24h"` | How long each operation may take, such as `"30m"` or `"24h"`. More than 0. |
 <!-- routes:end -->
 

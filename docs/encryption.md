@@ -91,7 +91,7 @@ codec server's encoding runs first, then the compiled-in codecs.
 
 | | Encrypted | Not encrypted |
 |---|---|---|
-| **Inbound Connector** | The message (the operation's input). The operation's summary (topic, partition, offset). Errors, as below. | The operation ID (`kafka-<hash>-<partition>-<offset>`: no message content). The endpoint, service and operation names. |
+| **Inbound Connector** | The message's value (the operation's input). The operation's summary (topic, partition, offset). Errors, as below. | The operation ID (`kafka-<hash>-<partition>-<offset>`: no message content). The endpoint, service and operation names. |
 | **Outbound Connector** | Each `write`'s input and result. Errors it returns: their details, messages and stack traces. | Each error's type. |
 | **Kafka** | | Messages: the Outbound Connector writes what the caller passed, decrypted, and the Inbound Connector delivers what is in the topic. To keep Kafka encrypted too, encrypt message values yourself before `write`. Dead letters are the original Kafka messages. |
 

@@ -99,15 +99,15 @@ func routeSection(i int, r setup.Route) report.Section {
 
 // routeBehavior is what the Inbound Connector will do for r, for the report.
 func routeBehavior(r setup.Route) []string {
-	undeliverable := fmt.Sprintf("Send messages that can't be delivered to the topic %q.", r.DeadLetterTopic)
+	undeliverable := fmt.Sprintf("Send messages that can't be delivered (a value that isn't valid UTF-8, or too large for an operation's input) to the topic %q.", r.DeadLetterTopic)
 	if r.DeleteDeadLetters {
-		undeliverable = "Delete messages that can't be delivered: log each one and skip it, so it is never delivered."
+		undeliverable = "Delete messages that can't be delivered (a value that isn't valid UTF-8, or too large for an operation's input): log each one and skip it, so it is never delivered."
 	}
 	lines := []string{
 		fmt.Sprintf("Join the consumer group %q and read the topic %q.", r.Group, r.Topic),
 		"A partition the consumer group has no committed offset for " + r.StartFrom.Meaning() + ".",
 		fmt.Sprintf("Read one message at a time and start one standalone Nexus operation for it, %s/%s through the endpoint %q, "+
-			"allowed %s to complete, then commit it. Nothing comes back: results aren't collected.", r.Service, r.Operation, r.Endpoint, r.OperationTimeout),
+			"whose input is {\"value\": ...}, the message's value as a string, allowed %s to complete, then commit it. Nothing comes back: results aren't collected.", r.Service, r.Operation, r.Endpoint, r.OperationTimeout),
 		"Start each message's operation without waiting for it to complete: a later message can be processed before an earlier one, even from the same partition.",
 		"A message read again after a crash or a rebalance gets the same operation ID, so it is never delivered to two operations.",
 		undeliverable,

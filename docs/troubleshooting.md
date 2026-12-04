@@ -148,7 +148,9 @@ doesn't run it again either: a message read again gets the same ID, which counts
 
 ## The Inbound Connector won't dead-letter on outages
 
-Only messages too large for an operation's input go to the dead-letter topic. Every other error
+Only two kinds of message go to the dead-letter topic: one whose value isn't valid UTF-8 (the
+operation's input is a string, so it is never sent; the dead letter's `dead-letter-reason` header
+says "not valid UTF-8"), and one too large for an operation's input. Every other error
 (Temporal unreachable, endpoint missing, standalone Nexus operations not enabled) is retried
 forever. The route waits rather than drain working messages into dead letters; the other routes
 carry on. Read the Inbound Connector's log, for the route's `topic=`, to diagnose a stalled stream.
@@ -170,8 +172,14 @@ with the same routes, up to one per partition.
 - **No AWS IAM, OAuth, or Kerberos login yet.** TLS, a username and password (SCRAM-SHA-256,
   SCRAM-SHA-512, PLAIN), and client certificates (mTLS) are supported. See [Connecting to
   Kafka](setup.md#connecting-to-kafka).
-- **The dead-letter topic is only for messages Temporal refuses.** The Inbound Connector doesn't see
-  failures inside the operations it starts.
+- **The dead-letter topic is only for messages that can't be sent**: a value that isn't valid
+  UTF-8, or one Temporal refuses as too large. The Inbound Connector doesn't see failures inside the
+  operations it starts.
+- **Binary values aren't delivered.** The receiver's input is the value as a string (`ReceiveInput.value`), so a message
+  whose value isn't valid UTF-8 (such as Avro or Protobuf bytes) goes to the dead-letter topic.
+  Write such values as text, such as JSON or base64, to deliver them.
+- **The receiver gets only the value.** Its key, headers, timestamp, topic, partition and offset
+  aren't sent. Put anything the receiver needs in the value.
 - **`write` can't write a tombstone.** A message's `value` is always bytes, so `write` has no way
   to write a null value.
 

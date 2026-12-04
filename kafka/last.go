@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/temporalio/nexus-connector-kafka/generated/kafkaapi"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
@@ -16,15 +15,15 @@ import (
 //
 // A partition whose last offset is a transaction marker, which holds no message, has nothing to
 // return from there; ReadLast then waits until ctx ends for it and uses the other partitions.
-func ReadLast(ctx context.Context, cfg Config, topic string) (rec kafkaapi.Record, ok bool, err error) {
+func ReadLast(ctx context.Context, cfg Config, topic string) (rec Record, ok bool, err error) {
 	admin, err := kgo.NewClient(cfg.clientOpts()...)
 	if err != nil {
-		return kafkaapi.Record{}, false, fmt.Errorf("create Kafka client: %w", err)
+		return Record{}, false, fmt.Errorf("create Kafka client: %w", err)
 	}
 	defer admin.Close()
 	starts, ends, err := listBounds(ctx, kadm.NewClient(admin), topic)
 	if err != nil {
-		return kafkaapi.Record{}, false, err
+		return Record{}, false, err
 	}
 
 	// Read each non-empty partition from its last offset.
@@ -36,11 +35,11 @@ func ReadLast(ctx context.Context, cfg Config, topic string) (rec kafkaapi.Recor
 		}
 	})
 	if len(assign) == 0 {
-		return kafkaapi.Record{}, false, nil
+		return Record{}, false, nil
 	}
 	cl, err := kgo.NewClient(cfg.readOpts(kgo.ConsumePartitions(map[string]map[int32]kgo.Offset{topic: assign}))...)
 	if err != nil {
-		return kafkaapi.Record{}, false, fmt.Errorf("create Kafka consumer: %w", err)
+		return Record{}, false, fmt.Errorf("create Kafka consumer: %w", err)
 	}
 	defer cl.Close()
 
@@ -51,7 +50,7 @@ func ReadLast(ctx context.Context, cfg Config, topic string) (rec kafkaapi.Recor
 			break
 		}
 		for _, fe := range fetches.Errors() {
-			return kafkaapi.Record{}, false, fmt.Errorf("read partition %d of %q: %w", fe.Partition, topic, fe.Err)
+			return Record{}, false, fmt.Errorf("read partition %d of %q: %w", fe.Partition, topic, fe.Err)
 		}
 		fetches.EachRecord(func(r *kgo.Record) {
 			if _, wanted := assign[r.Partition]; wanted {
@@ -60,7 +59,7 @@ func ReadLast(ctx context.Context, cfg Config, topic string) (rec kafkaapi.Recor
 		})
 	}
 	if len(last) == 0 {
-		return kafkaapi.Record{}, false, fmt.Errorf("read the last message of %q: none arrived before the time limit: %w", topic, ctx.Err())
+		return Record{}, false, fmt.Errorf("read the last message of %q: none arrived before the time limit: %w", topic, ctx.Err())
 	}
 
 	var newest *kgo.Record

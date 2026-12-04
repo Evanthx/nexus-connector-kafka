@@ -8,7 +8,6 @@ package main
 
 import (
 	"context"
-	"fmt"
 	"log"
 
 	"github.com/nexus-rpc/sdk-go/nexus"
@@ -35,18 +34,21 @@ const (
 // It doesn't loop. Each run handles one message and returns. The loop is in the Inbound Connector,
 // which starts a new receive operation, and so a new ReceiveWorkflow, for every message it reads.
 // The worker in main keeps running and takes each one from the task queue.
-func ReceiveWorkflow(ctx workflow.Context, rec kafkaapi.Record) (kafkaapi.ReceiveOutput, error) {
-	workflow.GetLogger(ctx).Info("Received message",
-		"topic", rec.Topic, "partition", rec.Partition, "offset", rec.Offset, "value", string(rec.Value))
+//
+// Its input is the message's value, as a string, and nothing else: no topic, key or headers. A
+// tombstone (null value) arrives as "". Its result is ignored.
+func ReceiveWorkflow(ctx workflow.Context, in kafkaapi.ReceiveInput) (kafkaapi.ReceiveOutput, error) {
+	workflow.GetLogger(ctx).Info("Received message", "value", in.Value)
 	return kafkaapi.ReceiveOutput{}, nil
 }
 
-// receiveOperation starts ReceiveWorkflow for each message. The workflow ID names the message's
-// topic, partition and offset.
-func receiveOperation() nexus.Operation[kafkaapi.Record, kafkaapi.ReceiveOutput] {
+// receiveOperation starts ReceiveWorkflow for each message. The workflow ID is the Nexus request
+// ID, which the server stores with the operation, so it is the same on every attempt to start it
+// and a retried start finds the workflow already running instead of starting another.
+func receiveOperation() nexus.Operation[kafkaapi.ReceiveInput, kafkaapi.ReceiveOutput] {
 	return temporalnexus.NewWorkflowRunOperation(kafkaapi.KafkaMessageReceiver.Receive.Name(), ReceiveWorkflow,
-		func(_ context.Context, rec kafkaapi.Record, _ nexus.StartOperationOptions) (client.StartWorkflowOptions, error) {
-			return client.StartWorkflowOptions{ID: fmt.Sprintf("kafka-message-%s-%d-%d", rec.Topic, rec.Partition, rec.Offset)}, nil
+		func(_ context.Context, _ kafkaapi.ReceiveInput, opts nexus.StartOperationOptions) (client.StartWorkflowOptions, error) {
+			return client.StartWorkflowOptions{ID: "kafka-message-" + opts.RequestID}, nil
 		})
 }
 

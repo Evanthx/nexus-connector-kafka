@@ -28,7 +28,9 @@ Temporal. It ships as two programs, which share their Kafka code and can run sid
 same topics:
 
 - **The Inbound Connector** reads messages from one or more Kafka topics and sends each topic's to a
-  Nexus endpoint you implement: it brings messages **in** to Temporal from Kafka.
+  Nexus endpoint you implement: it brings messages **in** to Temporal from Kafka. Your operation
+  receives only each message's value, as a string (`{"value": "..."}`), so it needs to know nothing
+  about Kafka.
 - **The Outbound Connector** runs as a Nexus operation that writes messages to the Kafka topics it
   allows: it sends messages **out** of Temporal to Kafka.
 
@@ -37,7 +39,8 @@ same topics:
 ┌──────────────────────────────┐  Nexus     ┌─────────────────────────────────┐
 │ consumer group member        │──────────▶ │ KafkaMessageReceiver.receive    │
 │  one operation per message   │  endpoint  │  (your service; one call per    │
-└──────────────────────────────┘            │   message)                      │
+└──────────────────────────────┘            │   message, input: its value as  │
+                                            │   a string, {value})            │
                                             └─────────────────────────────────┘
 
  namespace: kafka-test                       namespace: connectors
@@ -60,8 +63,9 @@ Every team that connects Kafka to Temporal tends to build the same things:
   only after Temporal accepts it. If the Inbound Connector restarts before committing, a message
   read again reuses its operation ID (built from its partition and offset), so its operation is
   never started twice, even if it failed: a failure is handled in Temporal.
-- **Dead-letter handling.** Messages too large to deliver go to a dead-letter topic instead of
-  stalling the stream indefinitely.
+- **Dead-letter handling.** Messages that can't be delivered (a value that isn't valid UTF-8 text,
+  or one too large for an operation's input) go to a dead-letter topic instead of stalling the
+  stream indefinitely.
 - **Writing with retries.** One `write` writes one message and returns its partition and offset.
   It fails at once with `Rejected` if Kafka refused the message for good (such as one over the
   broker's size limit: fix it first) or the topic isn't allowed. Any other failure, such as Kafka
@@ -101,15 +105,16 @@ It is not a fit when:
 **Messages can be processed out of order.** The Inbound Connector starts each message's operation
 without waiting for the one before to complete, so your receiver can use every worker it has.
 Operations start in offset order, but two messages from the same partition can run at the same time
-and finish in either order, and a failed operation doesn't hold back the ones after it. If your
-receiver needs order, it must restore it itself, such as by comparing offsets.
+and finish in either order, and a failed operation doesn't hold back the ones after it. Your
+receiver gets only each message's value, not its offset, so if it needs order, the messages must
+carry it themselves, such as a sequence number in the value.
 
 **A message is never delivered to two operations.** If the Inbound Connector stops
 after starting a message's operation but before committing, the message is read again, gets the
 same operation ID, and doesn't start a second operation. Still make the receiver idempotent, as a
-receiver should be: process each message in a workflow or activity whose ID is derived from the
-message, such as `<topic>-<partition>-<offset>`, so a second start for a message already handled
-is rejected as a duplicate.
+receiver should be: process each message in a workflow whose ID is derived from the Nexus request
+ID (the same on every attempt to start one operation), so a retried start finds the workflow
+already running instead of starting another.
 
 See [How it works: ordering](docs/how-it-works.md#ordering).
 

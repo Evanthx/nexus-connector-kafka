@@ -14,7 +14,6 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/temporalio/nexus-connector-kafka/generated/kafkaapi"
 	"github.com/temporalio/nexus-connector-kafka/kafka"
 	"github.com/temporalio/nexus-connector-kafka/nexus-connector-shared/configui"
 	"github.com/temporalio/nexus-connector-kafka/nexus-connector-shared/settings"
@@ -97,7 +96,7 @@ func describeRoute(i int, r setup.Route) string {
 	if r.DeleteDeadLetters {
 		deadLetters = "dead letters deleted"
 	}
-	return fmt.Sprintf("Route %d: topic %q to endpoint %q (%s/%s), group %q, start from %s, one operation per message, "+
+	return fmt.Sprintf("Route %d: topic %q to endpoint %q (%s/%s), group %q, start from %s, one operation per message (input: {\"value\": ...}, its value as a string), "+
 		"operations allowed %s, %s.",
 		i, r.Topic, r.Endpoint, r.Service, r.Operation, r.Group, r.StartFrom, r.OperationTimeout, deadLetters)
 }
@@ -200,7 +199,7 @@ func findTopic(ctx context.Context, cfg kafka.Config, topic, what, fix string, c
 
 // describeRecord is the message in lines for the page: where it is, then its key, value and
 // headers, as text, or base64 if they aren't UTF-8.
-func describeRecord(topic string, r kafkaapi.Record) []string {
+func describeRecord(topic string, r kafka.Record) []string {
 	lines := []string{fmt.Sprintf("Read the last message of %q: partition %d, offset %d, timestamp %s.", topic, r.Partition, r.Offset, r.Timestamp)}
 	lines = append(lines, "Key: "+text(r.Key))
 	if r.Tombstone {

@@ -13,7 +13,9 @@ The Kafka connector's operations are defined in one file,
   topic it names (`WriteInput.topic`, required; one the Outbound Connector allows) and returns its
   `partition` and `offset`.
 - **`KafkaMessageReceiver`**, which the Inbound Connector calls: `receive`, one call per message,
-  whose input is the message's `Record`. Implement this service to receive a route's messages.
+  whose input is `ReceiveInput`, an object with one field, `value`: the message's value as a string
+  (`""` for a null or empty value), and nothing else. Messages whose value isn't valid UTF-8 aren't
+  sent; they go to the dead-letter topic. Implement this service to receive a route's messages.
 
 The contract also defines every input and output type as JSON Schema. It is the source of truth for
 what a request may contain; the Outbound Connector rejects anything it doesn't allow.
@@ -77,6 +79,10 @@ Regenerate your client from the new `kafka.nexusrpc.yaml`. The service and opera
 wire are pinned in the contract, so a regenerated client keeps reaching the same operations.
 
 The inputs changed when each operation went to one message: `write` takes `topic`, `key`, `value`
-and `headers` directly (no `messages` list) and returns `partition` and `offset`, and `receive`
-takes one `Record` (no `records` list). Callers of `write` and services implementing `receive`
-built against the older contract must regenerate and update their code.
+and `headers` directly (no `messages` list) and returns `partition` and `offset`. Callers of
+`write` built against the older contract must regenerate and update their code.
+
+`receive` once took a `Record` (topic, partition, offset, timestamp, key, value, headers), and
+before that a `records` list. It now takes `ReceiveInput`, whose only field is `value`, the
+message's value as a string (not base64), and the `Record` type is gone from the contract.
+Services implementing `receive` must regenerate and update their code.

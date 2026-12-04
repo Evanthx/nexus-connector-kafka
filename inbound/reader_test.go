@@ -26,11 +26,11 @@ import (
 // fakeStarter records each start. fail, if set, decides an attempt's error.
 type fakeStarter struct {
 	mu        sync.Mutex
-	started   []kafkaapi.Record // every record started, in start order
-	ids       []string          // each start's operation ID
-	summaries []string          // each start's summary
+	started   []string // each start's input, in start order
+	ids       []string // each start's operation ID
+	summaries []string // each start's summary
 	attempts  map[string]int
-	fail      func(rec kafkaapi.Record, attempt int) error
+	fail      func(value string, attempt int) error
 	notify    chan struct{}
 }
 
@@ -39,16 +39,16 @@ func newFakeStarter() *fakeStarter {
 }
 
 func (f *fakeStarter) Send(_ context.Context, op nexussend.Operation) error {
-	id, rec := op.ID, op.Input.(kafkaapi.Record)
+	id, value := op.ID, op.Input.(kafkaapi.ReceiveInput).Value // the input is the message's value, nothing else
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.attempts[id]++
 	if f.fail != nil {
-		if err := f.fail(rec, f.attempts[id]); err != nil {
+		if err := f.fail(value, f.attempts[id]); err != nil {
 			return err
 		}
 	}
-	f.started = append(f.started, rec)
+	f.started = append(f.started, value)
 	f.ids = append(f.ids, id)
 	f.summaries = append(f.summaries, op.Summary)
 	f.notify <- struct{}{}
@@ -58,11 +58,16 @@ func (f *fakeStarter) Send(_ context.Context, op nexussend.Operation) error {
 func (f *fakeStarter) values() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	out := make([]string, len(f.started))
-	for i, r := range f.started {
-		out[i] = string(r.Value)
+	return slices.Clone(f.started)
+}
+
+// at is where a test message was produced, from its value: the partition from its first letter
+// (a, b, c, or m for 0) and the offset from its last digit.
+func at(value string) (partition, offset int64) {
+	if value[0] != 'm' {
+		partition = int64(value[0] - 'a')
 	}
-	return out
+	return partition, int64(value[len(value)-1] - '0')
 }
 
 // waitFor waits until operations have started for n records.
@@ -96,6 +101,18 @@ func produceTo(t *testing.T, cfg kafka.Config, topic string, partition int32, va
 	defer cl.Close()
 	for _, v := range values {
 		require.NoError(t, cl.ProduceSync(context.Background(), &kgo.Record{Topic: topic, Partition: partition, Value: []byte(v)}).FirstErr())
+	}
+}
+
+// produceRecords writes records as they are to the test topic's partition 0.
+func produceRecords(t *testing.T, cfg kafka.Config, recs ...*kgo.Record) {
+	t.Helper()
+	cl, err := kgo.NewClient(kgo.SeedBrokers(cfg.Brokers...), kgo.RecordPartitioner(kgo.ManualPartitioner()))
+	require.NoError(t, err)
+	defer cl.Close()
+	for _, r := range recs {
+		r.Topic = testenv.Topic
+		require.NoError(t, cl.ProduceSync(context.Background(), r).FirstErr())
 	}
 }
 
@@ -198,10 +215,10 @@ func TestInbound_OneOperationPerMessageInOrder(t *testing.T) {
 	starter.mu.Lock()
 	defer starter.mu.Unlock()
 	require.Len(t, starter.ids, 6, "one operation per message")
-	for i, rec := range starter.started {
-		require.Equal(t, opID(t, cfg, rec.Partition, rec.Offset), starter.ids[i], string(rec.Value))
-		require.Equal(t, fmt.Sprintf("Kafka %s/%d/%d", testenv.Topic, rec.Partition, rec.Offset), starter.summaries[i])
-		require.Equal(t, testenv.Topic, rec.Topic)
+	for i, v := range starter.started {
+		partition, offset := at(v)
+		require.Equal(t, opID(t, cfg, partition, offset), starter.ids[i], v)
+		require.Equal(t, fmt.Sprintf("Kafka %s/%d/%d", testenv.Topic, partition, offset), starter.summaries[i])
 	}
 	require.Contains(t, starter.ids, opID(t, cfg, 0, 3))
 	require.Contains(t, starter.ids, opID(t, cfg, 1, 1))
@@ -233,7 +250,7 @@ func TestInbound_UncommittedMessageIsDeliveredAgainWithTheSameID(t *testing.T) {
 	cfg := testenv.Kafka(t)
 	produce(t, cfg, 0, "m0", "m1", "m2")
 	stuck := newFakeStarter()
-	stuck.fail = func(kafkaapi.Record, int) error { return errors.New("unavailable") }
+	stuck.fail = func(string, int) error { return errors.New("unavailable") }
 	r := startInbound(t, cfg, "g", stuck)
 	id := opID(t, cfg, 0, 0)
 	require.Eventually(t, func() bool {
@@ -265,7 +282,7 @@ func TestInbound_StuckMessageDoesNotBlockARebalance(t *testing.T) {
 	var down atomic.Bool
 	down.Store(true)
 	stuck := newFakeStarter()
-	stuck.fail = func(kafkaapi.Record, int) error {
+	stuck.fail = func(string, int) error {
 		if down.Load() {
 			return errors.New("unavailable")
 		}
@@ -299,8 +316,9 @@ func TestInbound_StuckMessageDoesNotBlockARebalance(t *testing.T) {
 	var ids []string
 	for _, f := range []*fakeStarter{stuck, newcomer} {
 		f.mu.Lock()
-		for i, rec := range f.started {
-			require.Equal(t, opID(t, cfg, rec.Partition, rec.Offset), f.ids[i])
+		for i, v := range f.started {
+			partition, offset := at(v)
+			require.Equal(t, opID(t, cfg, partition, offset), f.ids[i])
 		}
 		ids = append(ids, f.ids...)
 		f.mu.Unlock()
@@ -317,7 +335,7 @@ func TestInbound_RetriesUntilStarted(t *testing.T) {
 	cfg := testenv.Kafka(t)
 	produce(t, cfg, 0, "m0")
 	starter := newFakeStarter()
-	starter.fail = func(_ kafkaapi.Record, attempt int) error {
+	starter.fail = func(_ string, attempt int) error {
 		if attempt < 3 {
 			return errors.New("unavailable")
 		}
@@ -335,8 +353,8 @@ func TestInbound_UndeliverableGoesToTheDeadLetterTopic(t *testing.T) {
 	produce(t, cfg, 0, "bad0", "bad1")
 	produce(t, cfg, 1, "good")
 	starter := newFakeStarter()
-	starter.fail = func(rec kafkaapi.Record, _ int) error {
-		if rec.Partition == 0 {
+	starter.fail = func(value string, _ int) error {
+		if strings.HasPrefix(value, "bad") {
 			return fmt.Errorf("%w: input exceeds size limit", nexussend.ErrTooLarge)
 		}
 		return nil
@@ -370,6 +388,46 @@ func TestInbound_UndeliverableGoesToTheDeadLetterTopic(t *testing.T) {
 	require.Equal(t, []string{"after"}, next.values(), "the dead-lettered messages were committed past")
 }
 
+// The operation's input is exactly {value}, the message's value as a string: no key, headers or Kafka
+// metadata. A tombstone (null value) and an empty value are both sent as "".
+func TestInbound_InputIsTheValueAsAString(t *testing.T) {
+	cfg := testenv.Kafka(t)
+	produceRecords(t, cfg,
+		&kgo.Record{Key: []byte("k"), Value: []byte(`{"id": 1, "name": "Zoë"}`), Headers: []kgo.RecordHeader{{Key: "h", Value: []byte("x")}}},
+		&kgo.Record{Key: []byte("deleted")}, // a tombstone
+		&kgo.Record{Value: []byte{}},
+	)
+	starter := newFakeStarter()
+	startInbound(t, cfg, "g", starter)
+	starter.waitFor(t, 3)
+	require.Equal(t, []string{`{"id": 1, "name": "Zoë"}`, "", ""}, starter.values())
+}
+
+// A message whose value isn't valid UTF-8 can't be a string input: it goes to the dead-letter
+// topic, unchanged, with the reason, and is never sent. The stream carries on past it.
+func TestInbound_NonUTF8ValueGoesToTheDeadLetterTopic(t *testing.T) {
+	cfg := testenv.Kafka(t)
+	binary := []byte{0xff, 0xfe, 'a'}
+	produceRecords(t, cfg, &kgo.Record{Value: binary}, &kgo.Record{Value: []byte("good")})
+	starter := newFakeStarter()
+	startInbound(t, cfg, "g", starter)
+	starter.waitFor(t, 1)
+	require.Equal(t, []string{"good"}, starter.values())
+
+	dls := deadLetters(t, cfg, 1)
+	require.Len(t, dls, 1)
+	require.Equal(t, binary, dls[0].Value)
+	headers := map[string]string{}
+	for _, h := range dls[0].Headers {
+		headers[h.Key] = string(h.Value)
+	}
+	require.Equal(t, testenv.Topic+"/0/0", headers[kafka.DeadLetterSourceHeader])
+	require.Contains(t, headers[kafka.DeadLetterReasonHeader], "not valid UTF-8")
+	starter.mu.Lock()
+	defer starter.mu.Unlock()
+	require.Zero(t, starter.attempts[opID(t, cfg, 0, 0)], "never sent")
+}
+
 // The topic's identity is asked for every message, so a topic deleted and created again while the
 // Inbound Connector runs gets operation IDs of its own.
 func TestInbound_IdentityIsCheckedForEveryMessage(t *testing.T) {
@@ -390,8 +448,8 @@ func TestInbound_IdentityIsCheckedForEveryMessage(t *testing.T) {
 
 	starter.mu.Lock()
 	defer starter.mu.Unlock()
-	require.Equal(t, operationID(sourceKey(kafka.TopicIdentity{Cluster: "c", TopicID: "first"}, testenv.Topic, "g"), starter.started[0]), starter.ids[0])
-	require.Equal(t, operationID(sourceKey(second, testenv.Topic, "g"), starter.started[1]), starter.ids[1])
+	require.Equal(t, operationID(sourceKey(kafka.TopicIdentity{Cluster: "c", TopicID: "first"}, testenv.Topic, "g"), kafka.Record{Offset: 0}), starter.ids[0])
+	require.Equal(t, operationID(sourceKey(second, testenv.Topic, "g"), kafka.Record{Offset: 1}), starter.ids[1])
 }
 
 // With deleteDeadLetters, a message that can't be delivered is deleted: nothing is written, and
@@ -400,8 +458,8 @@ func TestInbound_DeleteDeadLetters(t *testing.T) {
 	cfg := testenv.Kafka(t)
 	produce(t, cfg, 0, "bad", "good")
 	starter := newFakeStarter()
-	starter.fail = func(rec kafkaapi.Record, _ int) error {
-		if string(rec.Value) == "bad" {
+	starter.fail = func(value string, _ int) error {
+		if value == "bad" {
 			return fmt.Errorf("%w: input exceeds size limit", nexussend.ErrTooLarge)
 		}
 		return nil
@@ -431,12 +489,12 @@ func (w failingWriter) Write(context.Context, *kgo.Record) error {
 }
 
 func TestOperationID(t *testing.T) {
-	rec := kafkaapi.Record{Topic: "orders", Partition: 2, Offset: 41, Value: []byte("v")}
+	rec := kafka.Record{Topic: "orders", Partition: 2, Offset: 41, Value: []byte("v")}
 	require.Equal(t, "kafka-src-2-41", operationID("src", rec))
-	again := kafkaapi.Record{Topic: "orders", Partition: 2, Offset: 41, Value: []byte("v"), Timestamp: "later"}
+	again := kafka.Record{Topic: "orders", Partition: 2, Offset: 41, Value: []byte("v"), Timestamp: "later"}
 	require.Equal(t, operationID("src", rec), operationID("src", again), "a message read again gets the same ID")
-	require.NotEqual(t, operationID("src", rec), operationID("src", kafkaapi.Record{Partition: 2, Offset: 42}))
-	require.NotEqual(t, operationID("src", rec), operationID("src", kafkaapi.Record{Partition: 3, Offset: 41}))
+	require.NotEqual(t, operationID("src", rec), operationID("src", kafka.Record{Partition: 2, Offset: 42}))
+	require.NotEqual(t, operationID("src", rec), operationID("src", kafka.Record{Partition: 3, Offset: 41}))
 }
 
 // The source key is stable, and differs for every part of the source, including names that
@@ -530,10 +588,10 @@ func TestReport(t *testing.T) {
 	require.Regexp(t, `group +og\n`, report)
 	require.Regexp(t, `service +KafkaMessageReceiver \(from defaults\)`, report)
 	require.Regexp(t, `operation +receive \(from defaults\)`, report)
-	require.Contains(t, report, `Topic "events": Send messages that can't be delivered to the topic "events-dlq".`)
+	require.Contains(t, report, `Topic "events": Send messages that can't be delivered (a value that isn't valid UTF-8, or too large for an operation's input) to the topic "events-dlq".`)
 	require.Contains(t, report, `Topic "orders": Delete messages that can't be delivered`)
 	require.Contains(t, report, `Topic "events": Read one message at a time and start one standalone Nexus operation for it, `+
-		`KafkaMessageReceiver/receive through the endpoint "ep", allowed 2h0m0s to complete, then commit it.`)
+		`KafkaMessageReceiver/receive through the endpoint "ep", whose input is {"value": ...}, the message's value as a string, allowed 2h0m0s to complete, then commit it.`)
 	require.Contains(t, report, `Topic "events": A message read again after a crash or a rebalance gets the same operation ID, `+
 		`so it is never delivered to two operations.`)
 	require.Contains(t, report, "INBOUND_STATUS_INTERVAL")

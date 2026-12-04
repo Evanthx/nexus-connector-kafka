@@ -8,7 +8,6 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/temporalio/nexus-connector-kafka/generated/kafkaapi"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -151,7 +150,7 @@ func (m *GroupMember) resetRebalanceWanted() {
 // Message is one message read by a GroupMember, or none, when a rebalance is waiting. Commit it
 // once it is delivered.
 type Message struct {
-	Record kafkaapi.Record
+	Record Record
 	raw    *kgo.Record // nil if there is no message
 }
 

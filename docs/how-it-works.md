@@ -23,16 +23,18 @@ description for the Outbound Connector's Nexus endpoint.
 
 [`kafka.nexusrpc.yaml`](../kafka.nexusrpc.yaml) defines two Nexus services:
 
-- **`KafkaService`**, served by the Outbound Connector: `write`, one message per call. Its input
-  is `topic`, `key` (optional), `value` and `headers`; its output is the message's `partition` and
+- **`KafkaService`**, served by the Outbound Connector: `write`, one message per call. Its input is
+  `topic`, `key` (optional), `value` and `headers`; its output is the message's `partition` and
   `offset`.
 - **`KafkaMessageReceiver`**, which the Inbound Connector calls: `receive`, one call per message.
   You implement it to receive a route's messages.
 
-Each message is delivered as a `Record`, the operation's whole input: `topic`, `partition`, `offset`, `timestamp`, `key`, `value`,
-`tombstone`, and `headers`. Keys, values, and header values are bytes, base64 in JSON. `tombstone`
-is true for a message with no value at all (null in Kafka), which on a compacted topic deletes its
-key. Topic, partition, and offset together identify a message.
+`receive`'s input is `ReceiveInput`, an object with one field, `value`: the message's value as a
+string, and nothing else: no topic, partition, offset, key, headers or timestamp, so the receiver needs to know nothing about Kafka. A message
+with no value at all (null in Kafka, a tombstone, which on a compacted topic deletes its key) and
+one with an empty value are both sent as `""`. A value that isn't valid UTF-8 can't be carried
+faithfully as a string, so that message goes to the dead-letter topic instead (see below). Its
+output, `ReceiveOutput`, is empty, and the Inbound Connector ignores it.
 
 `make generate` turns the contract into `generated/kafkaapi` with
 [nexgen](https://github.com/temporalio/nexgen). The generated types check their input when decoded.
@@ -43,9 +45,10 @@ Edit `kafka.nexusrpc.yaml`, then run `make generate` and commit `generated/kafka
 downloads nexgen into `.build/` the first time. CI fails if the generated code is out of date.
 
 A change to the contract changes the wire format: callers of `write` and services implementing
-`receive` regenerate their clients from the new contract (see [Typed clients](clients.md)). Earlier
-versions sent several messages per operation (`messages` in `write`, `records` in `receive`); each
-operation now carries exactly one.
+`receive` regenerate their clients from the new contract (see [Typed clients](clients.md)). Earlier versions sent several messages per
+operation (`messages` in `write`, `records` in `receive`); each operation now carries exactly one.
+`receive` later took a `Record` with the message's Kafka metadata; it now takes only the value, as
+a string in `ReceiveInput.value`.
 
 ## Reading one message at a time
 
@@ -77,8 +80,8 @@ members, so running more Inbound Connectors with the same routes spreads the loa
 partition. When one stops, Kafka gives its partitions to the others. Every process runs every
 route; to give a busy topic processes of its own, run it in a separate deployment.
 
-For each message, it starts one standalone Nexus operation through the route's `endpoint`, with
-the summary `Kafka <topic>/<partition>/<offset>`. It doesn't wait for the operation to finish. Once
+For each message, it starts one standalone Nexus operation through the route's `endpoint`, whose
+input is `{value}`, the message's value as a string, with the summary `Kafka <topic>/<partition>/<offset>`. It doesn't wait for the operation to finish. Once
 Temporal accepts it, it commits the message and reads the next.
 
 **Throughput.** Each route starts roughly one operation per round trip to Temporal, per process.
@@ -103,7 +106,9 @@ operation is never run twice: a failed one was delivered, and is handled in Temp
 attaches to its operation or counts as delivered.
 
 **The dead-letter topic.** A message goes to the route's `deadLetterTopic` when no retry could deliver
-it: the server refuses it as too large ("exceeds size limit"). Set a route's `deleteDeadLetters` to `true` to delete undeliverable
+it: its value isn't valid UTF-8, so it can't be sent as a string (it is never sent), or the server
+refuses it as too large ("exceeds size limit"). The dead letter keeps the message's key, value and
+headers, and adds headers saying where it came from and why. Set a route's `deleteDeadLetters` to `true` to delete undeliverable
 messages instead. Every other error (Temporal unreachable, missing endpoint, etc.) is retried with
 backoff until it works. The stream waits rather than drain into dead letters.
 
@@ -126,8 +131,9 @@ as Temporal accepts it; it commits then too. It never waits for an operation to 
 next message's operation for a partition can run alongside, or before, the previous one. A failed
 operation doesn't hold anything back: find it with `temporal nexus operation list` (see above).
 
-Operations start in offset order, so a receiver that needs order can restore it, such as by
-comparing each message's offset with the last one it processed for that partition.
+Operations start in offset order, but the receiver gets only each message's value, not its
+offset. A receiver that needs order needs the messages to carry it, such as a sequence number in
+the value.
 
 ## The Outbound Connector
 

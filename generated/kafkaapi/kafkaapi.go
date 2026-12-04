@@ -25,10 +25,10 @@ var KafkaService = struct {
 var KafkaMessageReceiver = struct {
 	ServiceName string
 	// Receive one message from the topic.
-	Receive nexus.OperationReference[Record, ReceiveOutput]
+	Receive nexus.OperationReference[ReceiveInput, ReceiveOutput]
 }{
 	ServiceName: "KafkaMessageReceiver",
-	Receive:     nexus.NewOperationReference[Record, ReceiveOutput]("receive"),
+	Receive:     nexus.NewOperationReference[ReceiveInput, ReceiveOutput]("receive"),
 }
 
 // Header is generated from the corresponding JSON Schema definition.
@@ -99,6 +99,67 @@ func (m Header) MarshalJSON() ([]byte, error) {
 	return json.Marshal(out)
 }
 
+// ReceiveInput One message read from Kafka: only its value. Messages whose value is not
+// valid UTF-8 are not delivered; they go to the dead-letter topic.
+type ReceiveInput struct {
+	// Value The message's value as text; empty for a null (tombstone) or empty value
+	Value string `json:"value"`
+}
+
+// Validate checks m against every constraint and returns a PayloadValidationError
+// listing any violations.
+func (m ReceiveInput) Validate() error {
+	var errs []Violation
+	if len(errs) > 0 {
+		return newPayloadValidationError(errs)
+	}
+	return nil
+}
+
+// UnmarshalJSON parses data into m and validates it, returning a
+// PayloadValidationError listing any violations.
+func (m *ReceiveInput) UnmarshalJSON(data []byte) error {
+	var all map[string]json.RawMessage
+	if err := json.Unmarshal(data, &all); err != nil {
+		return err
+	}
+	var errs []Violation
+	for k := range all {
+		switch k {
+		case "value":
+		default:
+			errs = append(errs, Violation{memberPath(k), "unknown field"})
+		}
+	}
+	get := func(k string) *json.RawMessage {
+		if v, ok := all[k]; ok {
+			return &v
+		}
+		return nil
+	}
+	_ = get
+	if v, ok := parseStringField(get("value"), "value", true, false, &errs); ok {
+		m.Value = v
+	}
+	if len(errs) > 0 {
+		return newPayloadValidationError(errs)
+	}
+	return nil
+}
+
+// MarshalJSON validates m, then serializes it to JSON, returning a
+// PayloadValidationError if validation fails.
+func (m ReceiveInput) MarshalJSON() ([]byte, error) {
+	var errs []Violation
+	addViolations(&errs, m.Validate())
+	out := map[string]json.RawMessage{}
+	marshalField(out, "value", m.Value, &errs)
+	if len(errs) > 0 {
+		return nil, newPayloadValidationError(errs)
+	}
+	return json.Marshal(out)
+}
+
 // ReceiveOutput Empty: the Inbound Connector does not wait for a result.
 type ReceiveOutput struct {
 }
@@ -146,148 +207,6 @@ func (m ReceiveOutput) MarshalJSON() ([]byte, error) {
 	var errs []Violation
 	addViolations(&errs, m.Validate())
 	out := map[string]json.RawMessage{}
-	if len(errs) > 0 {
-		return nil, newPayloadValidationError(errs)
-	}
-	return json.Marshal(out)
-}
-
-// Record A message read from Kafka.
-type Record struct {
-	// Topic corresponds to the "topic" JSON property.
-	Topic string `json:"topic"`
-	// Partition corresponds to the "partition" JSON property.
-	Partition int64 `json:"partition"`
-	// Offset Together with topic and partition, identifies the message
-	Offset int64 `json:"offset"`
-	// Timestamp When the message was written, in RFC 3339 format
-	Timestamp string `json:"timestamp"`
-	// Key Message key; absent if the message has none
-	Key []byte `json:"key,omitempty"`
-	// Value Message value; empty for a tombstone
-	Value []byte `json:"value"`
-	// Tombstone True if the message has no value at all (null in Kafka), as when it
-	// deletes its key from a compacted topic. An empty value is not a tombstone
-	Tombstone bool `json:"tombstone"`
-	// Headers corresponds to the "headers" JSON property.
-	Headers []Header `json:"headers,omitempty"`
-}
-
-// Validate checks m against every constraint and returns a PayloadValidationError
-// listing any violations.
-func (m Record) Validate() error {
-	var errs []Violation
-	if m.Partition < -integerCap || m.Partition > integerCap {
-		errs = append(errs, Violation{"partition", "exceeds ±(2^53-1) integer cap"})
-	}
-	if m.Offset < -integerCap || m.Offset > integerCap {
-		errs = append(errs, Violation{"offset", "exceeds ±(2^53-1) integer cap"})
-	}
-	for i0, v0 := range m.Headers {
-		p0 := fmt.Sprintf("%s[%d]", "headers", i0)
-		mergeNested(&errs, p0, v0.Validate())
-	}
-	if len(errs) > 0 {
-		return newPayloadValidationError(errs)
-	}
-	return nil
-}
-
-// UnmarshalJSON parses data into m and validates it, returning a
-// PayloadValidationError listing any violations.
-func (m *Record) UnmarshalJSON(data []byte) error {
-	var all map[string]json.RawMessage
-	if err := json.Unmarshal(data, &all); err != nil {
-		return err
-	}
-	var errs []Violation
-	for k := range all {
-		switch k {
-		case "topic", "partition", "offset", "timestamp", "key", "value", "tombstone", "headers":
-		default:
-			errs = append(errs, Violation{memberPath(k), "unknown field"})
-		}
-	}
-	get := func(k string) *json.RawMessage {
-		if v, ok := all[k]; ok {
-			return &v
-		}
-		return nil
-	}
-	_ = get
-	if v, ok := parseStringField(get("topic"), "topic", true, false, &errs); ok {
-		m.Topic = v
-	}
-	if v, ok := parseIntegerField(get("partition"), "partition", true, false, &errs); ok {
-		m.Partition = v
-	}
-	if v, ok := parseIntegerField(get("offset"), "offset", true, false, &errs); ok {
-		m.Offset = v
-	}
-	if v, ok := parseStringField(get("timestamp"), "timestamp", true, false, &errs); ok {
-		m.Timestamp = v
-	}
-	if s, ok := parseStringField(get("key"), "key", false, false, &errs); ok {
-		if v, ok := decodeBase64("key", s, _nexgenJsonSchemaBase64ContentEncoding, &errs); ok {
-			m.Key = v
-		}
-	}
-	if s, ok := parseStringField(get("value"), "value", true, false, &errs); ok {
-		if v, ok := decodeBase64("value", s, _nexgenJsonSchemaBase64ContentEncoding, &errs); ok {
-			m.Value = v
-		}
-	}
-	if v, ok := parseBoolField(get("tombstone"), "tombstone", true, false, &errs); ok {
-		m.Tombstone = v
-	}
-	if raw := get("headers"); raw == nil {
-	} else if isNull(*raw) {
-		errs = append(errs, Violation{"headers", "explicit null not allowed"})
-	} else {
-		var elems0 []json.RawMessage
-		if err := json.Unmarshal(*raw, &elems0); err != nil {
-			errs = append(errs, Violation{"headers", "expected array"})
-		} else {
-			m.Headers = make([]Header, 0, len(elems0))
-			for i0, e0 := range elems0 {
-				p0 := fmt.Sprintf("%s[%d]", "headers", i0)
-				if isNull(e0) {
-					errs = append(errs, Violation{p0, "explicit null not allowed"})
-					continue
-				}
-				var value0 Header
-				if err := json.Unmarshal(e0, &value0); err != nil {
-					mergeNested(&errs, p0, err)
-				} else {
-					m.Headers = append(m.Headers, value0)
-				}
-			}
-		}
-	}
-	if len(errs) > 0 {
-		return newPayloadValidationError(errs)
-	}
-	return nil
-}
-
-// MarshalJSON validates m, then serializes it to JSON, returning a
-// PayloadValidationError if validation fails.
-func (m Record) MarshalJSON() ([]byte, error) {
-	var errs []Violation
-	addViolations(&errs, m.Validate())
-	out := map[string]json.RawMessage{}
-	marshalField(out, "topic", m.Topic, &errs)
-	marshalField(out, "partition", m.Partition, &errs)
-	marshalField(out, "offset", m.Offset, &errs)
-	marshalField(out, "timestamp", m.Timestamp, &errs)
-	if m.Key != nil {
-		marshalField(out, "key", encodeBase64(m.Key), &errs)
-	}
-	marshalField(out, "value", encodeBase64(m.Value), &errs)
-	marshalField(out, "tombstone", m.Tombstone, &errs)
-	if m.Headers != nil {
-		marshalField(out, "headers", m.Headers, &errs)
-	}
 	if len(errs) > 0 {
 		return nil, newPayloadValidationError(errs)
 	}
