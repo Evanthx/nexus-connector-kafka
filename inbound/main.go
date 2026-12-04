@@ -19,7 +19,6 @@ import (
 	"os/signal"
 	"slices"
 	"syscall"
-	"time"
 
 	"github.com/temporalio/nexus-connector-kafka/kafka"
 	"github.com/temporalio/nexus-connector-kafka/nexus-connector-shared/nexussend"
@@ -137,23 +136,11 @@ func runReaders(ctx context.Context, readers []*reader) error {
 }
 
 // newSender returns the sender for route's operations: it starts each one on route's endpoint,
-// retrying until it starts, and, with maxMessagesPerMinute set, waits for each message's turn in
-// the rate first. The rate limit is outside the retries, so a retried start isn't counted twice.
+// retrying until it starts.
 func newSender(c client.Client, route setup.Route, logger *slog.Logger) (nexussend.Sender, error) {
 	nexus, err := nexussend.NewNexus(c, route.Endpoint, route.Service, route.Operation, route.OperationTimeout)
 	if err != nil {
 		return nil, err
 	}
-	return layers(nexus, route, nexussend.Backoff, logger)
-}
-
-// layers wraps base in the retries and, if route sets one, the rate limit, with the rate limit
-// outside, so each message is counted once however many attempts its start takes. Each route has its
-// own, so one route's limit never slows another.
-func layers(base nexussend.Sender, route setup.Route, retryDelay func(attempt int) time.Duration, logger *slog.Logger) (nexussend.Sender, error) {
-	var sender nexussend.Sender = nexussend.NewRetrying(base, retryDelay, logger)
-	if route.MaxMessagesPerMinute == 0 {
-		return sender, nil
-	}
-	return nexussend.NewRateLimited(sender, route.MaxMessagesPerMinute)
+	return nexussend.NewRetrying(nexus, nexussend.Backoff, logger), nil
 }

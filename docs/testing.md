@@ -22,8 +22,7 @@ What the tests cover:
   refusing a topic Kafka marks internal.
 - `inbound/`: delivery order, commits, redelivery with the same operation ID, releasing a stuck
   message for a rebalance, operation IDs' source key and its check on every message, which refusals
-  count as undeliverable, retries, the dead-letter topic, the
-  per-route rate limit, a route that can't deliver not holding up another, and one failing route
+  count as undeliverable, retries, the dead-letter topic, a route that can't deliver not holding up another, and one failing route
   stopping every route with each member leaving its group. Its end-to-end tests start a dev server
   and deliver to a receiver in another namespace, and two routes to two endpoints.
 - `kafka/`: `writer_test.go` has a fake Kafka (`testenv.Refusing`) refuse a write, and checks which

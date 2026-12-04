@@ -508,9 +508,9 @@ func TestConfigFrom(t *testing.T) {
 func TestReport(t *testing.T) {
 	env := inboundEnv(settings.Map{
 		"KAFKA_USERNAME": "connector", "KAFKA_PASSWORD": "secret-password",
-		"INBOUND_CONFIG": `{"defaults": {"maxMessagesPerMinute": 600, "service": "KafkaMessageReceiver", "operation": "receive"}, "routes": [
+		"INBOUND_CONFIG": `{"defaults": {"operationTimeout": "2h", "service": "KafkaMessageReceiver", "operation": "receive"}, "routes": [
 			{"topic": "events", "endpoint": "ep", "group": "eg", "deadLetterTopic": "events-dlq"},
-			{"topic": "orders", "endpoint": "op", "group": "og", "deleteDeadLetters": true, "maxMessagesPerMinute": 60}]}`,
+			{"topic": "orders", "endpoint": "op", "group": "og", "deleteDeadLetters": true, "operationTimeout": "1h"}]}`,
 	})
 	cfg, err := configFrom(env)
 	require.NoError(t, err)
@@ -520,9 +520,9 @@ func TestReport(t *testing.T) {
 	require.Regexp(t, `routes +INBOUND_CONFIG\n`, report)
 	require.Contains(t, report, "Route 0: events")
 	require.Contains(t, report, "Route 1: orders")
-	require.Regexp(t, `maxMessagesPerMinute +600 \(from defaults\)`, report)
-	require.Regexp(t, `maxMessagesPerMinute +60\n`, report)
-	for _, gone := range []string{"batchSize", "batchTimeLimit", "maxInputBytes"} {
+	require.Regexp(t, `operationTimeout +2h \(from defaults\)`, report)
+	require.Regexp(t, `operationTimeout +1h\n`, report)
+	for _, gone := range []string{"batchSize", "batchTimeLimit", "maxInputBytes", "ordering", "maxMessagesPerMinute"} {
 		require.NotContains(t, report, gone)
 	}
 	require.Regexp(t, `startFrom +oldest \(default\)`, report)
@@ -533,7 +533,7 @@ func TestReport(t *testing.T) {
 	require.Contains(t, report, `Topic "events": Send messages that can't be delivered to the topic "events-dlq".`)
 	require.Contains(t, report, `Topic "orders": Delete messages that can't be delivered`)
 	require.Contains(t, report, `Topic "events": Read one message at a time and start one standalone Nexus operation for it, `+
-		`KafkaMessageReceiver/receive through the endpoint "ep", allowed 24h0m0s to complete, then commit it.`)
+		`KafkaMessageReceiver/receive through the endpoint "ep", allowed 2h0m0s to complete, then commit it.`)
 	require.Contains(t, report, `Topic "events": A message read again after a crash or a rebalance gets the same operation ID, `+
 		`so it is never delivered to two operations.`)
 	require.Contains(t, report, "INBOUND_STATUS_INTERVAL")
@@ -609,8 +609,7 @@ func (s *syncBuffer) String() string {
 	return s.b.String()
 }
 
-// While a message is being delivered, such as retrying a start or waiting for the rate limit, the
-// status line says so instead of "Waiting for messages".
+// While a message is being delivered, such as retrying a start, the status line says so instead of "Waiting for messages".
 func TestReportStatus_StillDelivering(t *testing.T) {
 	var buf syncBuffer
 	r := &reader{topic: "events", statusInterval: 20 * time.Millisecond, partitions: func() []int32 { return []int32{0} }, logger: slog.New(slog.NewTextHandler(&buf, nil))}

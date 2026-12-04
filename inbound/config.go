@@ -72,16 +72,15 @@ func routeSection(i int, r setup.Route) report.Section {
 		deadLetters = "(not set)"
 	}
 	values := map[string]string{
-		"topic":                r.Topic,
-		"endpoint":             r.Endpoint,
-		"group":                r.Group,
-		"service":              r.Service,
-		"operation":            r.Operation,
-		"startFrom":            string(r.StartFrom),
-		"deadLetterTopic":      deadLetters,
-		"deleteDeadLetters":    strconv.FormatBool(r.DeleteDeadLetters),
-		"operationTimeout":     report.Duration(r.OperationTimeout),
-		"maxMessagesPerMinute": rateMeaning(r),
+		"topic":             r.Topic,
+		"endpoint":          r.Endpoint,
+		"group":             r.Group,
+		"service":           r.Service,
+		"operation":         r.Operation,
+		"startFrom":         string(r.StartFrom),
+		"deadLetterTopic":   deadLetters,
+		"deleteDeadLetters": strconv.FormatBool(r.DeleteDeadLetters),
+		"operationTimeout":  report.Duration(r.OperationTimeout),
 	}
 	s := report.Section{Title: fmt.Sprintf("Route %d: %s", i, r.Topic)}
 	for _, f := range setup.RouteFields {
@@ -110,7 +109,6 @@ func routeBehavior(r setup.Route) []string {
 		fmt.Sprintf("Read one message at a time and start one standalone Nexus operation for it, %s/%s through the endpoint %q, "+
 			"allowed %s to complete, then commit it. Nothing comes back: results aren't collected.", r.Service, r.Operation, r.Endpoint, r.OperationTimeout),
 		"Start each message's operation without waiting for it to complete: a later message can be processed before an earlier one, even from the same partition.",
-		rateBehavior(r),
 		"A message read again after a crash or a rebalance gets the same operation ID, so it is never delivered to two operations.",
 		undeliverable,
 	}
@@ -118,20 +116,4 @@ func routeBehavior(r setup.Route) []string {
 		lines[i] = fmt.Sprintf("Topic %q: %s", r.Topic, l)
 	}
 	return lines
-}
-
-// rateMeaning is maxMessagesPerMinute for the report.
-func rateMeaning(r setup.Route) string {
-	if r.MaxMessagesPerMinute == 0 {
-		return "no limit"
-	}
-	return strconv.Itoa(r.MaxMessagesPerMinute)
-}
-
-// rateBehavior says how fast the route sends, for the report.
-func rateBehavior(r setup.Route) string {
-	if r.MaxMessagesPerMinute == 0 {
-		return "Send messages as fast as Kafka has them: maxMessagesPerMinute isn't set."
-	}
-	return fmt.Sprintf("Send at most %d messages a minute from this process, spread evenly; messages waiting their turn stay in Kafka.", r.MaxMessagesPerMinute)
 }

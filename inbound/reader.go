@@ -27,8 +27,7 @@ type deadLetterWriter interface {
 // in the dead-letter topic), so a crash means messages are delivered again, never lost.
 type reader struct {
 	member *kafka.GroupMember
-	// sender starts each operation: retrying until it starts, and within the rate limit if one is
-	// set. It returns an error only if the input is refused as too large or ctx ends.
+	// sender starts each operation, retrying until it starts. It returns an error only if the input is refused as too large or ctx ends.
 	sender          nexussend.Sender
 	deadLetters     deadLetterWriter                                   // nil when deleteDeadLetters is set
 	identify        func(context.Context) (kafka.TopicIdentity, error) // the topic's current identity

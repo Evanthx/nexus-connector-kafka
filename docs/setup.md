@@ -285,8 +285,7 @@ be on.
     "startFrom": "oldest",
     "deadLetterTopic": "dead-letters",
     "deleteDeadLetters": false,
-    "operationTimeout": "24h",
-    "maxMessagesPerMinute": 0
+    "operationTimeout": "24h"
   },
   "routes": [
     { "topic": "orders", "endpoint": "orders-receiver", "group": "orders-reader" },
@@ -299,8 +298,7 @@ be on.
       "startFrom": "newest",
       "deadLetterTopic": "",
       "deleteDeadLetters": true,
-      "operationTimeout": "1h",
-      "maxMessagesPerMinute": 600
+      "operationTimeout": "1h"
     }
   ]
 }
@@ -320,7 +318,6 @@ The fields (generated from `setup/routes.go` with `make docs`):
 | `deadLetterTopic` | yes | none | An existing topic, not one any route streams, for messages too large to deliver. Set this or `deleteDeadLetters`, not both. On a route, either one replaces the other from `defaults`. |
 | `deleteDeadLetters` | yes | `false` | `true` to log and skip messages too large to deliver, instead of writing them to `deadLetterTopic`. |
 | `operationTimeout` | yes | `"24h"` | How long each operation may take, such as `"30m"` or `"24h"`. More than 0. |
-| `maxMessagesPerMinute` | yes | `0` (no limit) | The most messages this route sends to Temporal a minute, such as `600`, spread evenly: it waits before each operation until its turn, and the waiting messages stay in Kafka. `0` for no limit. The limit is per route and per process: three Inbound Connectors with `600` send up to 1,800 a minute between them. Messages sent to the dead-letter topic don't count. |
 <!-- routes:end -->
 
 ## Environment variables

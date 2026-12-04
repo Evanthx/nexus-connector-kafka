@@ -62,8 +62,6 @@ Every team that connects Kafka to Temporal tends to build the same things:
   never started twice, even if it failed: a failure is handled in Temporal.
 - **Dead-letter handling.** Messages too large to deliver go to a dead-letter topic instead of
   stalling the stream indefinitely.
-- **Rate limiting.** A route's `maxMessagesPerMinute` caps how many messages a minute go into
-  Temporal, so a burst on the topic can't overwhelm your service; the rest wait in Kafka.
 - **Writing with retries.** One `write` writes one message and returns its partition and offset.
   It fails at once with `Rejected` if Kafka refused the message for good (such as one over the
   broker's size limit: fix it first) or the topic isn't allowed. Any other failure, such as Kafka

@@ -17,10 +17,10 @@ import (
 
 func TestParseRoutes_DefaultsAndOverrides(t *testing.T) {
 	routes, err := ParseRoutes([]byte(`{
-		"defaults": {"deadLetterTopic": "dlq", "maxMessagesPerMinute": 600, "service": "KafkaMessageReceiver", "operation": "receive"},
+		"defaults": {"deadLetterTopic": "dlq", "operationTimeout": "2h", "service": "KafkaMessageReceiver", "operation": "receive"},
 		"routes": [
 			{"topic": "orders", "endpoint": "orders-receiver", "group": "orders-reader"},
-			{"topic": "customers", "endpoint": "c", "maxMessagesPerMinute": 300, "group": "mine", "service": "Mine"}
+			{"topic": "customers", "endpoint": "c", "operationTimeout": "3h", "group": "mine", "service": "Mine"}
 		]}`))
 	require.NoError(t, err)
 	require.Len(t, routes, 2)
@@ -29,20 +29,19 @@ func TestParseRoutes_DefaultsAndOverrides(t *testing.T) {
 	require.Equal(t, "orders", orders.Topic)
 	require.Equal(t, "orders-reader", orders.Group, "used as is")
 	require.Equal(t, "dlq", orders.DeadLetterTopic, "from defaults")
-	require.Equal(t, 600, orders.MaxMessagesPerMinute, "from defaults")
 	require.Equal(t, "KafkaMessageReceiver", orders.Service, "from defaults")
 	require.Equal(t, "receive", orders.Operation, "from defaults")
 	require.Equal(t, kafka.StartFromOldest, orders.StartFrom)
-	require.Equal(t, 24*time.Hour, orders.OperationTimeout)
-	require.Equal(t, FromDefaults, orders.Origin["maxMessagesPerMinute"])
+	require.Equal(t, 2*time.Hour, orders.OperationTimeout, "from defaults")
+	require.Equal(t, FromDefaults, orders.Origin["operationTimeout"])
 	require.Equal(t, FromRoute, orders.Origin["topic"])
 	require.Equal(t, FromDefaults, orders.Origin["service"])
 	require.Equal(t, FromDefaults, orders.Origin["operation"])
 	require.NotContains(t, orders.Origin, "startFrom", "built in")
 
 	customers := routes[1]
-	require.Equal(t, 300, customers.MaxMessagesPerMinute, "the route wins")
-	require.Equal(t, FromRoute, customers.Origin["maxMessagesPerMinute"])
+	require.Equal(t, 3*time.Hour, customers.OperationTimeout, "the route wins")
+	require.Equal(t, FromRoute, customers.Origin["operationTimeout"])
 	require.Equal(t, "mine", customers.Group, "used as is")
 	require.Equal(t, "Mine", customers.Service, "the route wins")
 	require.Equal(t, "receive", customers.Operation, "from defaults")
@@ -62,27 +61,28 @@ func TestParseRoutes_SyntaxErrorHasLineAndColumn(t *testing.T) {
 func TestParseRoutes_Strict(t *testing.T) {
 	_, err := ParseRoutes([]byte(`{
 		"version": 1,
-		"defaults": {"endpoint": "e", "maxmessagesperminute": 5, "maxMessagesPerMinute": "5"},
+		"defaults": {"endpoint": "e", "operationtimeout": "1h", "operationTimeout": 5},
 		"routes": [{"topic": "t", "endpoint": "e", "deleteDeadLetters": "yes", "groupPrefix": "x", "operationTimeout": 5}]}`))
 	require.EqualError(t, err, `unknown key "version": only defaults and routes are allowed`+"\n"+
 		`defaults: unknown key "endpoint": set it on each route`+"\n"+
-		`defaults.maxMessagesPerMinute must be a whole number, at least 0, not "5"`+"\n"+
-		`defaults: unknown key "maxmessagesperminute"`+"\n"+
+		`defaults.operationTimeout must be a duration as a string, such as "500ms" or "1h"`+"\n"+
+		`defaults: unknown key "operationtimeout"`+"\n"+
 		`routes[0] (t): deleteDeadLetters must be true or false`+"\n"+
 		`routes[0] (t): unknown key "groupPrefix"`+"\n"+
 		`routes[0] (t): operationTimeout must be a duration as a string, such as "500ms" or "1h"`)
 }
 
-// The batching and ordering settings are gone: a route that still sets them fails, in defaults or
+// The batching, ordering and rate-limit settings are gone: a route that still sets them fails, in defaults or
 // on a route, rather than being silently ignored.
 func TestParseRoutes_RemovedSettingsAreUnknown(t *testing.T) {
 	_, err := ParseRoutes([]byte(`{
 		"defaults": {"service": "S", "operation": "op", "deleteDeadLetters": true, "batchSize": 10, "ordering": "none"},
-		"routes": [{"topic": "t", "endpoint": "e", "group": "g", "batchTimeLimit": "1s", "maxInputBytes": 1000, "ordering": "partition"}]}`))
+		"routes": [{"topic": "t", "endpoint": "e", "group": "g", "batchTimeLimit": "1s", "maxInputBytes": 1000, "ordering": "partition", "maxMessagesPerMinute": 60}]}`))
 	require.EqualError(t, err, `defaults: unknown key "batchSize"`+"\n"+
 		`defaults: unknown key "ordering"`+"\n"+
 		`routes[0] (t): unknown key "batchTimeLimit"`+"\n"+
 		`routes[0] (t): unknown key "maxInputBytes"`+"\n"+
+		`routes[0] (t): unknown key "maxMessagesPerMinute"`+"\n"+
 		`routes[0] (t): unknown key "ordering"`)
 }
 
@@ -254,12 +254,12 @@ func TestParseRoutes_RouteOverridesDeadLetters(t *testing.T) {
 // null is the same as "" and as leaving a field out, on every kind of field.
 func TestParseRoutes_NullIsUnset(t *testing.T) {
 	routes, err := ParseRoutes([]byte(`{
-		"defaults": {"service": "MyReceiver", "operation": "op", "maxMessagesPerMinute": 7, "deleteDeadLetters": true, "startFrom": null},
-		"routes": [{"topic": "t", "endpoint": "e", "group": "g", "service": null, "maxMessagesPerMinute": null, "deadLetterTopic": null, "deleteDeadLetters": null}]}`))
+		"defaults": {"service": "MyReceiver", "operation": "op", "operationTimeout": "7m", "deleteDeadLetters": true, "startFrom": null},
+		"routes": [{"topic": "t", "endpoint": "e", "group": "g", "service": null, "operationTimeout": null, "deadLetterTopic": null, "deleteDeadLetters": null}]}`))
 	require.NoError(t, err)
 	r := routes[0]
 	require.Equal(t, "MyReceiver", r.Service)
-	require.Equal(t, 7, r.MaxMessagesPerMinute)
+	require.Equal(t, 7*time.Minute, r.OperationTimeout)
 	require.True(t, r.DeleteDeadLetters, "null doesn't override defaults' true")
 	require.Empty(t, r.DeadLetterTopic)
 	require.Equal(t, kafka.StartFromOldest, r.StartFrom)

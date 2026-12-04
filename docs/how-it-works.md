@@ -13,7 +13,7 @@ The Kafka connector ships as two programs: the Inbound Connector and the Outboun
 | `configui/` | The setup page (`make configui`): `connector.go` lists the two programs and their Kafka checks; the page itself is in `nexus-connector-shared/configui`. It shows `setup.Inbound` and `setup.Outbound`, tests values without changing any environment, and lists the `export` lines; see [Setup](setup.md#work-out-your-settings-in-a-browser). Not part of either program. `configui/gendocs` writes `docs/setup.md`'s tables (`make docs`). |
 | `generated/kafkaapi/` | Go types for the contract, generated from `kafka.nexusrpc.yaml`. |
 | `test/` | Testing only: a receiver for the Inbound Connector, a caller for the Outbound Connector, shared end-to-end test setup, and a local Kafka. |
-| `nexus-connector-shared/` | Code every Go connector shares, the same in every Go connector repo; see its [README](../nexus-connector-shared/README.md). `settings` (declaring and reading environment variables; the only code that reads the environment), `temporalclient` (the Temporal client options), `codec` ([encryption](encryption.md)), `startup` (how each program starts), `report` (the startup report), `deadline` (a call's time limit, for Outbound Connectors whose calls run as standalone activities; this repo's doesn't use it), `nexussend` (how the Inbound Connector sends each message, one operation per message: starting the operation, retrying, the rate limit), `configui` (the setup page), and test helpers with the demo codec (`test/encryption`). |
+| `nexus-connector-shared/` | Code every Go connector shares, the same in every Go connector repo; see its [README](../nexus-connector-shared/README.md). `settings` (declaring and reading environment variables; the only code that reads the environment), `temporalclient` (the Temporal client options), `codec` ([encryption](encryption.md)), `startup` (how each program starts), `report` (the startup report), `deadline` (a call's time limit, for Outbound Connectors whose calls run as standalone activities; this repo's doesn't use it), `nexussend` (how the Inbound Connector sends each message, one operation per message: starting the operation and retrying), `configui` (the setup page), and test helpers with the demo codec (`test/encryption`). |
 
 At the top level, `kafka.nexusrpc.yaml` is the contract and `endpoint-description.md` is the
 description for the Outbound Connector's Nexus endpoint.
@@ -64,7 +64,7 @@ so an Inbound Connector that stops before its first commit starts at the same pl
 
 The Inbound Connector streams one or more topics, each a **route** in its JSON configuration
 (`INBOUND_CONFIG` or `INBOUND_CONFIG_FILE`; see [Inbound routes](setup.md#inbound-routes)). Each
-route runs on its own: its own Kafka client and consumer group, its own sender (and rate limit),
+route runs on its own: its own Kafka client and consumer group, its own sender,
 and its own log lines, marked `topic=`. A route that can't deliver, such as one whose endpoint is
 missing, retries without holding up the others. A route that fails for good (its Kafka client
 closing) stops every route: each leaves its consumer group and the process exits with the error.
@@ -105,15 +105,6 @@ attaches to its operation or counts as delivered.
 it: the server refuses it as too large ("exceeds size limit"). Set a route's `deleteDeadLetters` to `true` to delete undeliverable
 messages instead. Every other error (Temporal unreachable, missing endpoint, etc.) is retried with
 backoff until it works. The stream waits rather than drain into dead letters.
-
-**The rate limit.** With a route's `maxMessagesPerMinute` set, the route sends at
-most that many messages a minute, spread evenly. Before each operation it waits for the message's
-turn; messages waiting their turn stay in Kafka, not in Temporal, so a slow receiver or a
-downstream limit doesn't pile operations up in Temporal. The limit is per process: three Inbound
-Connectors in one group, each with `600`, send up to 1,800 a minute between them. A message is
-counted once, however many attempts its start takes; messages sent to the dead-letter topic aren't
-counted. While it waits, Kafka can still rebalance: the wait ends, the message is released, and it
-is delivered later.
 
 **When an Inbound Connector operation fails.** Once Temporal accepts an operation, it is durable. An
 operation still ends unsuccessfully if the receiving service fails it, it is cancelled or
@@ -188,7 +179,7 @@ Temporal Cloud bills by [Action](https://docs.temporal.io/evaluate/cloud/actions
   message. There is no activity behind it.
 
 So every message costs at least one Action each way. A busy topic costs in proportion to its
-message rate; a route's `maxMessagesPerMinute` caps it.
+message rate.
 
 ## Possible future changes
 

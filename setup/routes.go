@@ -22,16 +22,15 @@ import (
 
 // Route is one topic the Inbound Connector streams, with every setting resolved.
 type Route struct {
-	Topic                string
-	Endpoint             string
-	Group                string // the consumer group
-	Service              string
-	Operation            string
-	StartFrom            kafka.StartFrom
-	DeadLetterTopic      string // "" when DeleteDeadLetters
-	DeleteDeadLetters    bool
-	OperationTimeout     time.Duration
-	MaxMessagesPerMinute int // 0 for no limit
+	Topic             string
+	Endpoint          string
+	Group             string // the consumer group
+	Service           string
+	Operation         string
+	StartFrom         kafka.StartFrom
+	DeadLetterTopic   string // "" when DeleteDeadLetters
+	DeleteDeadLetters bool
+	OperationTimeout  time.Duration
 	// Origin says where each field's value came from: FromRoute or FromDefaults. A field not in it
 	// has its built-in default.
 	Origin map[string]Origin
@@ -144,14 +143,6 @@ var RouteFields = []RouteField{
 		Help: "How long each operation may take, such as `\"30m\"` or `\"24h\"`. More than 0.",
 		set:  duration(func(r *Route, d time.Duration) { r.OperationTimeout = d }, 24*time.Hour),
 	},
-	{
-		Name: "maxMessagesPerMinute", Default: "`0` (no limit)",
-		Help: "The most messages this route sends to Temporal a minute, such as `600`, spread evenly: it waits before " +
-			"each operation until its turn, and the waiting messages stay in Kafka. " +
-			"`0` for no limit. The limit is per route and per process: three Inbound Connectors with `600` send up to " +
-			"1,800 a minute between them. Messages sent to the dead-letter topic don't count.",
-		set: whole(0, func(r *Route, n int) { r.MaxMessagesPerMinute = n }),
-	},
 }
 
 func str(raw json.RawMessage) (string, error) {
@@ -169,17 +160,6 @@ func text(set func(r *Route, v string)) func(*Route, json.RawMessage) error {
 			return err
 		}
 		set(r, v)
-		return nil
-	}
-}
-
-func whole(least int, set func(r *Route, n int)) func(*Route, json.RawMessage) error {
-	return func(r *Route, raw json.RawMessage) error {
-		var n int
-		if err := json.Unmarshal(raw, &n); err != nil || n < least {
-			return fmt.Errorf("must be a whole number, at least %d, not %s", least, raw)
-		}
-		set(r, n)
 		return nil
 	}
 }
@@ -536,8 +516,7 @@ const RoutesExample = `{
     "startFrom": "oldest",
     "deadLetterTopic": "dead-letters",
     "deleteDeadLetters": false,
-    "operationTimeout": "24h",
-    "maxMessagesPerMinute": 0
+    "operationTimeout": "24h"
   },
   "routes": [
     { "topic": "orders", "endpoint": "orders-receiver", "group": "orders-reader" },
@@ -549,8 +528,7 @@ const RoutesExample = `{
       "operation": "receive",
       "startFrom": "newest",
       "deleteDeadLetters": true,
-      "operationTimeout": "1h",
-      "maxMessagesPerMinute": 600
+      "operationTimeout": "1h"
     }
   ]
 }

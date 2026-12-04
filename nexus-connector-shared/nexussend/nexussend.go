@@ -5,10 +5,10 @@
 //
 // A Sender is built in layers, each a Sender wrapping the next:
 //
-//	sender := nexussend.NewRateLimited(nexussend.NewRetrying(nexus, backoff, logger), perMinute)
+//	sender := nexussend.NewRetrying(nexus, backoff, logger)
 //
-// Nexus starts the operation. Retrying retries it until it starts, so a retry never counts
-// against the rate limit again. RateLimited waits until the message's turn in the rate.
+// Nexus starts the operation. Retrying retries it until it starts. A new layer for shared sending
+// behaviour (metrics, logging) is another Sender wrapping these.
 package nexussend
 
 import (

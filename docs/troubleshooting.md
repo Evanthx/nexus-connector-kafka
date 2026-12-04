@@ -159,13 +159,7 @@ restart.
 
 ## The Inbound Connector falls behind the topic
 
-If a route's `maxMessagesPerMinute` is set and messages arrive faster than that, the route sends
-at the limit and the rest wait in Kafka: the consumer group's lag grows, and the
-log shows no errors. That is the limit working. Raise it, or run
-more Inbound Connectors with the same routes (up to one per partition; the limit is per route and
-per process). The startup report's `maxMessagesPerMinute` line for the route shows the limit in use.
-
-With no limit, a route still reads one message at a time and starts roughly one operation per round
+A route reads one message at a time and starts roughly one operation per round
 trip to Temporal, per process. A topic busier than that falls behind: run more Inbound Connectors
 with the same routes, up to one per partition.
 

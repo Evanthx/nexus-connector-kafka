@@ -119,7 +119,7 @@ func TestSettings_JSON(t *testing.T) {
 func TestTest_ReportsEverySettingsProblemAsStartupDoes(t *testing.T) {
 	programs := ct.WithTemporalTimeout(programs, time.Second)
 	values := map[string]string{
-		"INBOUND_CONFIG":   `{"routes": [{"topic": "orders", "startFrom": "yesterday", "maxMessagesPerMinute": -1, "deleteDeadLetters": true}]}`,
+		"INBOUND_CONFIG":   `{"routes": [{"topic": "orders", "startFrom": "yesterday", "operationTimeout": "soon", "deleteDeadLetters": true}]}`,
 		"TEMPORAL_ADDRESS": "127.0.0.1:1", "TEMPORAL_NAMESPACE": "connectors",
 	}
 	_, resp := ct.PostTest(t, configui.NewServer(pageTitle, ct.BaseEnv(t, nil), programs), configui.TestRequest{Program: "inbound", Values: values})
@@ -134,7 +134,7 @@ func TestTest_ReportsEverySettingsProblemAsStartupDoes(t *testing.T) {
 	values["KAFKA_BROKERS"] = "127.0.0.1:1"
 	_, resp = ct.PostTest(t, configui.NewServer(pageTitle, ct.BaseEnv(t, nil), programs), configui.TestRequest{Program: "inbound", Values: values})
 	require.Equal(t, []string{
-		"routes[0] (orders): maxMessagesPerMinute must be a whole number, at least 0, not -1",
+		`routes[0] (orders): operationTimeout must be a duration such as "500ms" or "1h", not "soon"`,
 		`routes[0] (orders): startFrom must be "oldest" or "newest", not "yesterday"`,
 	}, ct.CheckTitled(t, resp, "Settings").Problems)
 	require.Contains(t, ct.CheckTitled(t, resp, "Temporal").Problems[0], "Failed to connect to Temporal at 127.0.0.1:1")
@@ -185,16 +185,15 @@ func TestTest_InboundRoutes(t *testing.T) {
 		"KAFKA_BROKERS": brokers, "TEMPORAL_ADDRESS": "127.0.0.1:1", "TEMPORAL_NAMESPACE": "connectors",
 		"INBOUND_CONFIG": `{"defaults": {"deadLetterTopic": "orders-dlq", "service": "KafkaMessageReceiver", "operation": "receive"}, "routes": [
 			{"topic": "orders", "endpoint": "ep", "group": "orders-reader"},
-			{"topic": "customers", "endpoint": "ep2", "group": "customers-reader", "deleteDeadLetters": true, "maxMessagesPerMinute": 60}]}`,
+			{"topic": "customers", "endpoint": "ep2", "group": "customers-reader", "deleteDeadLetters": true}]}`,
 	}}
 	_, resp := ct.PostTest(t, h, req)
 	r := ct.CheckTitled(t, resp, "Routes")
 	require.Empty(t, r.Problems)
 	require.Equal(t, `Route 0: topic "orders" to endpoint "ep" (KafkaMessageReceiver/receive), group "orders-reader", `+
 		`start from oldest, one operation per message, operations allowed 24h0m0s, `+
-		`no rate limit, dead letters to "orders-dlq".`, r.Passed[0])
+		`dead letters to "orders-dlq".`, r.Passed[0])
 	require.Contains(t, r.Passed[1], `Route 1: topic "customers" to endpoint "ep2"`)
-	require.Contains(t, r.Passed[1], "at most 60 messages a minute")
 	require.Contains(t, r.Passed[1], "dead letters deleted")
 	require.Contains(t, strings.Join(r.Passed, "\n"), `found the dead-letter topic "orders-dlq"`)
 	require.Contains(t, strings.Join(r.Passed, "\n"), `found the topic "customers"`)

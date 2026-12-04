@@ -100,8 +100,7 @@ selected Temporal profile file sets beside each `TEMPORAL_*` field.
    Fields (built-in default): `topic`, `endpoint`, `group` (required, routes only: the consumer
    group, used as is), `service` and `operation` (required, on the route or in `defaults`; the
    contract's are `KafkaMessageReceiver` and `receive`), `startFrom` (`oldest` or `newest`), `deadLetterTopic`, `deleteDeadLetters`
-   (`false`), `operationTimeout` (`"24h"`),
-   `maxMessagesPerMinute` (0, no limit; per route and per process). Strict: unknown keys are errors. `""` or `null` is the same as
+   (`false`), `operationTimeout` (`"24h"`). Strict: unknown keys are errors. `""` or `null` is the same as
    leaving a field out. On a route, `deadLetterTopic` or `deleteDeadLetters` replaces the other
    from `defaults`. No two routes may share a topic or a consumer group. `docs/setup.md#inbound-routes`
    has the full table and example; `make configui`'s **Insert example** fills one in.
@@ -174,8 +173,8 @@ encrypted, and the demo (`DEMO_ENCRYPTION_KEY`, `go run ./nexus-connector-shared
 - **Never share the Inbound Connector's consumer group** with any other live Kafka consumer. Each
   consumer group gets every message, so separate groups can read the same topic.
 - **Every message costs at least one billable Action.** The Inbound Connector starts one Nexus
-  operation per message, and each `write` writes one. A route's `maxMessagesPerMinute` caps the
-  Inbound Connector's rate.
+  operation per message, and each `write` writes one. There is no rate limit: the Inbound
+  Connector sends as fast as it reads.
 - **The Inbound Connector won't dead-letter on outages.** Only messages too large for an
   operation's input go to the dead-letter topic. Every other error, such as Temporal unreachable or
   an endpoint that doesn't exist, is retried forever, and the stream waits. Read the Inbound
@@ -395,7 +394,7 @@ Needs Go SDK v1.50 or later (the standalone Nexus client).
 
 **`inbound/`**
 - `main.run` builds one `reader` per route (`newReader`: its own `GroupMember`, sender from
-  `layers`, and logger `With("topic", ...)`; one dead-letter `Writer` shared) after `Ready` waits
+  `newSender`, and logger `With("topic", ...)`; one dead-letter `Writer` shared) after `Ready` waits
   for every route's topics, then `runReaders` runs them under `errgroup.WithContext`: the first
   error cancels the rest, and each reader closes its member (leaving its group) before
   `runReaders` returns.
@@ -403,9 +402,8 @@ Needs Go SDK v1.50 or later (the standalone Nexus client).
   - `deliver` starts one operation whose input is the message's `Record`, with the summary
     `Kafka <topic>/<partition>/<offset>`.
   - `Commit` uses a context that survives shutdown.
-- `reader` sends each operation through a `nexussend.Sender` built by `layers` in `main.go`:
-  `RateLimited` (only with the route's `maxMessagesPerMinute`) around `Retrying` around `Nexus`.
-  The rate limit is outside the retries so a message counts once, and per route.
+- `reader` sends each operation through a `nexussend.Sender` built by `newSender` in `main.go`:
+  `Retrying` around `Nexus`, one per route. There is no rate limit.
 - Only one thing goes to the dead-letter topic: a message whose start the server refuses with an
   `InvalidArgument` saying the input exceeds the size limit (`refusedAsTooLarge`). The check is
   local because gRPC's own too-large error is an internal SDK type. Every other error retries forever, so an outage stalls
@@ -477,10 +475,6 @@ Needs Go SDK v1.50 or later (the standalone Nexus client).
   `refusedAsTooLarge` maps the server's size refusal to `ErrTooLarge`.
 - `Retrying` retries every error but `ErrTooLarge` forever, with `Backoff`, until ctx
   ends. A retry never runs a closed operation again.
-- `RateLimited` is a token bucket (`golang.org/x/time/rate`): `NewRateLimited(next, perMinute)`,
-  burst 1, one message per operation.
-  It reserves and waits itself, so a wait ends only when ctx does, and cancels the reservation if
-  it does, so unsent messages aren't counted.
 
 **`nexus-connector-shared/codec`**
 - `Apply(env, &opts)`, called by `temporalclient.Options` after the namespace is final, wraps the data
