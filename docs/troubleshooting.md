@@ -75,16 +75,20 @@ that stops moving says why:
 
 ## Errors from `write`
 
-A failure that retrying can't fix ends the operation at once, with Kafka's message and an
-`ApplicationError` cause the caller finds with `errors.As`:
+Every error `write` returns is a Nexus handler error, typed with Temporal's own handler error
+types. Its cause is an `ApplicationError` with no error type of the connector's own, and always
+one detail, a `WriteError`: the topic the write named and Kafka's error code (`kafkaError`, empty
+when the failure didn't come from Kafka). A failure that retrying can't fix ends the operation at
+once, and nothing was written:
 
-| Type | Cause | Fix |
+| Handler error | Cause | Fix |
 |---|---|---|
-| `Rejected` | Kafka refused the message for good, such as a message over the broker's size limit, or `TOPIC_AUTHORIZATION_FAILED`; or the write named a topic the Outbound Connector doesn't allow (`topic "x" isn't one this Outbound Connector writes to`). Nothing was written. It has no details. | Fix the message, the Kafka login's permissions on the topic, or the topic name (or add it to `KAFKA_TOPICS` and restart), and resend it. |
+| `BAD_REQUEST` | The write named a topic the Outbound Connector doesn't allow (`topic "x" isn't one this Outbound Connector writes to`). `kafkaError` is empty. | Fix the topic name, or add it to `KAFKA_TOPICS` and restart, and resend it. |
+| `INTERNAL`, non-retryable | Kafka refused the message for good, such as a message over the broker's size limit (`kafkaError` `MESSAGE_TOO_LARGE`), or `TOPIC_AUTHORIZATION_FAILED`. | Fix the message or the Kafka login's permissions on the topic, and resend it. |
 
 A broker's `UNKNOWN_SERVER_ERROR`, and the idempotent producer's sequence and epoch errors, which
 kgo marks final, are tried again within the same attempt, at once and then halfway to its
-deadline, before they count as `Rejected`. A write that failed for a reason
+deadline, before they count as refused for good. A write that failed for a reason
 that may pass (Kafka unreachable, slow, or not acknowledging, or a listed topic deleted after
 startup) is retried by the caller's
 Temporal server, with its own backoff, until the caller's Nexus operation times out.

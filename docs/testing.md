@@ -26,14 +26,14 @@ What the tests cover:
   stopping every route with each member leaving its group. Its end-to-end tests start a dev server
   and deliver to a receiver in another namespace, and two routes to two endpoints.
 - `kafka/`: `writer_test.go` has a fake Kafka (`testenv.Refusing`) refuse a write, and checks which
-  errors are `Rejected` and which are left to retry.
+  errors are refused for good (`kafka.ErrRejected`) and which are left to retry.
 - `outbound/write_test.go`: the tries within one attempt against a fake that refuses a set number
   of times: the second try is at once, the third waits until halfway, a failure left after three
-  tries is `Rejected`, and the topic holds the message exactly once.
+  tries is final, and the topic holds the message exactly once.
 - `outbound/`: its configuration and startup report, and the `dedupe-id` header built from the
-  Nexus request ID, `KAFKA_TOPICS`, and refusing a topic not on the list. Its end-to-end tests
+  Nexus request ID, `KAFKA_TOPICS`, and refusing a topic not on the list. `TestHandlerError` checks every handler error's type and that its cause always has a `WriteError` detail, with no error type of the connector's own. Its end-to-end tests
   write across namespaces through the endpoint, write two topics through one Outbound Connector,
-  refuse a topic not allowed as `Rejected` with nothing written, fail a write Kafka rejects at once as `Rejected`, retry a
+  refuse a topic not allowed as `BAD_REQUEST` with nothing written, fail a write Kafka refuses at once as a non-retryable `INTERNAL` handler error with Kafka's error code in its details, retry a
   failing write until the caller's Nexus operation times out, and write with encryption.
 
 ## Demo
@@ -174,8 +174,8 @@ Connector doesn't allow:
 go run ./test/nexuscaller/starter write -topic dead-letters "not allowed"
 ```
 
-It fails at once with a `Rejected` error, `topic "dead-letters" isn't one this Outbound Connector
-writes to`, and writes nothing. To see what is in a topic from the command line:
+It fails at once with a `BAD_REQUEST` handler error, `topic "dead-letters" isn't one this Outbound
+Connector writes to`, and writes nothing. To see what is in a topic from the command line:
 
 ```bash
 test/kafka/scripts/consume.sh orders

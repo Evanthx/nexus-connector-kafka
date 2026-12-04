@@ -20,7 +20,8 @@ const replyMargin = time.Second
 // writes within the Nexus request and returns, with no activity or workflow behind it. Each
 // attempt has until replyMargin before the request's deadline (10 seconds by default on the
 // server). A failure retrying can fix is a retryable handler error, which the caller's server
-// retries with its own backoff until the caller's Nexus operation times out; Rejected is final.
+// retries with its own backoff until the caller's Nexus operation times out; a write Kafka refused
+// for good, or to a topic not allowed, is final (see handlerError).
 func newService(w *topicWriter) *nexus.Service {
 	write := nexus.NewSyncOperation(kafkaapi.KafkaService.Write.Name(),
 		func(ctx context.Context, in kafkaapi.WriteInput, opts nexus.StartOperationOptions) (kafkaapi.WriteOutput, error) {
@@ -35,7 +36,7 @@ func newService(w *topicWriter) *nexus.Service {
 				if writeCtx.Err() != nil && ctx.Err() == nil {
 					err = fmt.Errorf("%w: Kafka didn't acknowledge the write in time; the Outbound Connector's log has the Kafka client's errors", err)
 				}
-				return kafkaapi.WriteOutput{}, handlerError(err)
+				return kafkaapi.WriteOutput{}, handlerError(in.Topic, err)
 			}
 			temporalnexus.GetLogger(ctx).Info("Wrote message", "topic", in.Topic, "partition", out.Partition, "offset", out.Offset)
 			return out, nil

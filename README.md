@@ -67,8 +67,9 @@ Every team that connects Kafka to Temporal tends to build the same things:
   or one too large for an operation's input) go to a dead-letter topic instead of stalling the
   stream indefinitely.
 - **Writing with retries.** One `write` writes one message and returns its partition and offset.
-  It fails at once with `Rejected` if Kafka refused the message for good (such as one over the
-  broker's size limit: fix it first) or the topic isn't allowed. Any other failure, such as Kafka
+  It fails at once, not retried, if Kafka refused the message for good (such as one over the
+  broker's size limit: fix it first) or the topic isn't allowed, with Kafka's error code in the
+  error's details. Any other failure, such as Kafka
   unreachable, is retried for you until your call times out. Delivery is at least once: a write whose reply is lost (the Outbound Connector crashing after
   Kafka accepted it, or Kafka taking too long to confirm it) is retried, and its message is
   written again. Consumers that can't tolerate a duplicate drop them by `dedupe-id`.

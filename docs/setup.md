@@ -105,7 +105,7 @@ Inbound Connector.
 | Variable | Set it to |
 |---|---|
 | `KAFKA_BROKERS` | Your Kafka brokers, comma-separated `host:port`. |
-| `KAFKA_TOPICS` | The topics callers may write to, comma-separated exact names. A write to any other topic is `Rejected` and writes nothing. |
+| `KAFKA_TOPICS` | The topics callers may write to, comma-separated exact names. A write to any other topic fails as a bad request and writes nothing. |
 | `KAFKA_USERNAME`, `KAFKA_PASSWORD` | Your Kafka username and password, if your Kafka needs a login. See [Connecting to Kafka](#connecting-to-kafka). |
 | `KAFKA_TLS` | `true` if your Kafka needs encrypted connections, as hosted Kafka services do. |
 | `NEXUS_TASK_QUEUE` | The task queue to serve, such as `nexus-connector-kafka` (required: no default). Give each Outbound Connector in a namespace its own. |
@@ -406,7 +406,7 @@ gRPC headers sent with every call to Temporal: `TEMPORAL_GRPC_META_<NAME>` sends
 
 | Variable | Required | Default | Meaning |
 |---|---|---|---|
-| `KAFKA_TOPICS` | yes |  | The topics callers may write to, as a comma-separated list of exact names, such as `orders,billing`. A write names its topic; one not on this list is refused (`Rejected`) and nothing is written. Every topic must exist when the Outbound Connector starts. Topics Kafka marks internal are refused. |
+| `KAFKA_TOPICS` | yes |  | The topics callers may write to, as a comma-separated list of exact names, such as `orders,billing`. A write names its topic; one not on this list is refused as a bad request (`BAD_REQUEST`) and nothing is written. Every topic must exist when the Outbound Connector starts. Topics Kafka marks internal are refused. |
 | `NEXUS_TASK_QUEUE` | yes |  | The task queue the Outbound Connector polls and its Nexus endpoint targets, such as `nexus-connector-kafka`. There is no default. Give each Outbound Connector in a namespace its own. |
 
 ### Temporal

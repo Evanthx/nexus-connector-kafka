@@ -138,8 +138,8 @@ the value.
 ## The Outbound Connector
 
 **An allowlist of topics.** An Outbound Connector writes to the topics in `KAFKA_TOPICS`, exact
-names, no wildcards. Each `write` names its topic; one not on the list fails at once as `Rejected`,
-with nothing written, and the error never shows the list. Everyone who can
+names, no wildcards. Each `write` names its topic; one not on the list fails at once as a `BAD_REQUEST`
+handler error, with nothing written, and the error never shows the list. Everyone who can
 call the endpoint can write to every listed topic, so callers with different access get separate
 Outbound Connectors, each with its own `KAFKA_TOPICS`, `NEXUS_TASK_QUEUE` and endpoint. Every
 listed topic must exist at startup, and topics Kafka marks internal are refused. A listed topic
@@ -164,9 +164,13 @@ waiting for Kafka 1 second before it, so it can reply with the reason.
 
 **Retries are the caller's server's.** A write Kafka refuses for good (`kafka.ErrRejected`, such
 as a message too large, or `TOPIC_AUTHORIZATION_FAILED`) fails the operation at once with a
-`Rejected` error, with no details. A message that failed with an error a moment later can pass
+non-retryable `INTERNAL` handler error. A message that failed with an error a moment later can pass
 (`UNKNOWN_SERVER_ERROR`, the idempotent producer's sequence and epoch errors) is sent again within
-the attempt, at once and then halfway to its deadline; if it still fails, it is `Rejected`. Any
+the attempt, at once and then halfway to its deadline; if it still fails, it is refused for good too.
+Every handler error's cause is an `ApplicationError` with no error type of the connector's own and
+one detail, a `WriteError` (the topic, and Kafka's error code if any), so callers branch on
+Temporal's handler error types and read the details; no Go error is carried as a cause, which
+Temporal would otherwise turn into errors typed with Go's internal type names. Any
 other failure is a retryable `UNAVAILABLE` handler error, which the caller's
 Temporal server retries with its own backoff (server-wide: 1 second, growing to at most 1 hour
 between attempts; `component.nexusoperations.retryPolicy.*`) until the caller's Nexus operation's

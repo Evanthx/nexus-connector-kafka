@@ -97,8 +97,8 @@ codec server's encoding runs first, then the compiled-in codecs.
 
 **Errors are encrypted too.** With a codec set, both programs use a failure converter that
 encrypts each error's details, message and stack trace (`EncodeCommonAttributes`). Temporal then
-stores the message as `Encoded failure`; the error's type (such as `Rejected`) and whether it
-is retryable stay readable, so callers can still branch on them. Your workers need the same failure
+stores the message as `Encoded failure`; whether it is retryable, and the Nexus
+handler error's type (such as `BAD_REQUEST`), stay readable, so callers can still branch on them. Your workers need the same failure
 converter to read the messages: `temporal.NewDefaultFailureConverter` with your data converter and
 `EncodeCommonAttributes: true`; the demo's ENCRYPTION blocks set it. Without it, a worker sees `Encoded failure` and no error is
 raised. The Temporal UI shows the messages through the codec server; without it, `Encoded failure`.

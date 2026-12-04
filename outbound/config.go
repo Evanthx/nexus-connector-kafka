@@ -52,7 +52,7 @@ func (s config) report(env settings.Env, cfg kafka.Config, temporal client.Optio
 		fmt.Sprintf("Serve the KafkaService Nexus service, with the operation write, for the topics %s.", quoted(s.topics)),
 		fmt.Sprintf("Take Nexus requests on the task queue %q: point this Outbound Connector's Nexus endpoint at it.", s.taskQueue),
 		"Write messages to the topic each write names within its Nexus request, with no activity, each with a dedupe-id header. " +
-			"A write to a topic not listed is Rejected and writes nothing. " +
+			"A write to a topic not listed fails as a bad request and writes nothing. " +
 			"A failed write is retried by the caller's Temporal server until the caller's Nexus operation times out.",
 	}
 	return report.Format("Outbound Connector", sections, behavior)

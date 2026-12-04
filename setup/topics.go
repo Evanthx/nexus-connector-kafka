@@ -34,7 +34,7 @@ var KafkaTopics = settings.Define(settings.Variable{
 	Name:     "KAFKA_TOPICS",
 	Required: "yes",
 	Help: "The topics callers may write to, as a comma-separated list of exact names, such as `orders,billing`. " +
-		"A write names its topic; one not on this list is refused (`Rejected`) and nothing is written. " +
+		"A write names its topic; one not on this list is refused as a bad request (`BAD_REQUEST`) and nothing is written. " +
 		"Every topic must exist when the Outbound Connector starts. Topics Kafka marks internal are refused.",
 }, func(v string) ([]string, error) {
 	if v == "" {

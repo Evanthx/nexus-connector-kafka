@@ -4,31 +4,57 @@ import (
 	"errors"
 
 	"github.com/nexus-rpc/sdk-go/nexus"
+	"github.com/temporalio/nexus-connector-kafka/generated/kafkaapi"
 	"github.com/temporalio/nexus-connector-kafka/kafka"
+	"github.com/twmb/franz-go/pkg/kerr"
 	"go.temporal.io/sdk/temporal"
 )
 
-// ErrorTypeRejected is the type of the ApplicationError a caller gets when Kafka refused the
-// message for a reason retrying can't fix, for example a message larger than the broker allows, or
-// the write named a topic the Outbound Connector doesn't write to. Nothing was written. It is final:
-// the caller's server doesn't retry the write. Callers find it with errors.As. A write that failed
-// with an error retrying could fix is retried instead, until the caller's Nexus operation times
-// out.
-const ErrorTypeRejected = "Rejected"
-
-// handlerError turns an error from writing into what the write operation returns: a write to a
-// topic not allowed, or a rejected message, is Rejected, a non-retryable handler error carrying
-// Kafka's message; anything else is a retryable UNAVAILABLE handler error, so the caller's server
-// retries the write.
-func handlerError(err error) error {
+// handlerError turns err, from writing to topic, into what the write operation returns: a Nexus
+// handler error classified by Temporal's own types, with no error type of the connector's own. Its
+// cause is an ApplicationError with an empty type and one detail, a kafkaapi.WriteError naming
+// the topic and Kafka's error code, so callers always have details to read. Nothing was written.
+//
+//   - A topic the Outbound Connector doesn't write to: BAD_REQUEST, not retried.
+//   - Kafka refused the message for good (kafka.ErrRejected): a non-retryable INTERNAL handler
+//     error and a non-retryable cause.
+//   - Anything else: a retryable UNAVAILABLE handler error, which the caller's server retries until
+//     the caller's Nexus operation times out.
+func handlerError(topic string, err error) error {
+	details := kafkaapi.WriteError{Topic: topic}
+	var kafkaErr *kerr.Error
+	if errors.As(err, &kafkaErr) {
+		details.KafkaError = kafkaErr.Message
+	}
 	var notAllowed *topicNotAllowed
-	if errors.As(err, &notAllowed) || errors.Is(err, kafka.ErrRejected) {
+	switch {
+	case errors.As(err, &notAllowed):
+		return &nexus.HandlerError{
+			Type:    nexus.HandlerErrorTypeBadRequest,
+			Message: err.Error(),
+			Cause:   applicationError(err, true, details),
+		}
+	case errors.Is(err, kafka.ErrRejected):
 		return &nexus.HandlerError{
 			Type:          nexus.HandlerErrorTypeInternal,
 			Message:       err.Error(),
-			Cause:         temporal.NewNonRetryableApplicationError(err.Error(), ErrorTypeRejected, nil),
+			Cause:         applicationError(err, true, details),
 			RetryBehavior: nexus.HandlerErrorRetryBehaviorNonRetryable,
 		}
 	}
-	return &nexus.HandlerError{Type: nexus.HandlerErrorTypeUnavailable, Message: err.Error(), Cause: err}
+	return &nexus.HandlerError{
+		Type:    nexus.HandlerErrorTypeUnavailable,
+		Message: err.Error(),
+		Cause:   applicationError(err, false, details),
+	}
+}
+
+// applicationError is err as an ApplicationError with an empty type and details as its one
+// detail. It never carries err itself as a cause: Temporal would turn each wrapped Go error into
+// an ApplicationError typed with the Go type's name.
+func applicationError(err error, nonRetryable bool, details kafkaapi.WriteError) error {
+	return temporal.NewApplicationErrorWithOptions(err.Error(), "", temporal.ApplicationErrorOptions{
+		NonRetryable: nonRetryable,
+		Details:      []any{details},
+	})
 }

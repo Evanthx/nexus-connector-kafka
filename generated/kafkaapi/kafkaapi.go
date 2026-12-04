@@ -213,6 +213,76 @@ func (m ReceiveOutput) MarshalJSON() ([]byte, error) {
 	return json.Marshal(out)
 }
 
+// WriteError The details of every error write returns, on the ApplicationError that is
+// the handler error's cause: which topic the write named, and Kafka's error code if
+// Kafka refused it. Nothing was written.
+type WriteError struct {
+	// Topic The topic the write named
+	Topic string `json:"topic"`
+	// KafkaError Kafka's error code, such as MESSAGE_TOO_LARGE or
+	// TOPIC_AUTHORIZATION_FAILED; empty when the failure didn't come from Kafka, such as a
+	// topic the Outbound Connector doesn't write to, or Kafka not answering in time
+	KafkaError string `json:"kafkaError"`
+}
+
+// Validate checks m against every constraint and returns a PayloadValidationError
+// listing any violations.
+func (m WriteError) Validate() error {
+	var errs []Violation
+	if len(errs) > 0 {
+		return newPayloadValidationError(errs)
+	}
+	return nil
+}
+
+// UnmarshalJSON parses data into m and validates it, returning a
+// PayloadValidationError listing any violations.
+func (m *WriteError) UnmarshalJSON(data []byte) error {
+	var all map[string]json.RawMessage
+	if err := json.Unmarshal(data, &all); err != nil {
+		return err
+	}
+	var errs []Violation
+	for k := range all {
+		switch k {
+		case "topic", "kafkaError":
+		default:
+			errs = append(errs, Violation{memberPath(k), "unknown field"})
+		}
+	}
+	get := func(k string) *json.RawMessage {
+		if v, ok := all[k]; ok {
+			return &v
+		}
+		return nil
+	}
+	_ = get
+	if v, ok := parseStringField(get("topic"), "topic", true, false, &errs); ok {
+		m.Topic = v
+	}
+	if v, ok := parseStringField(get("kafkaError"), "kafkaError", true, false, &errs); ok {
+		m.KafkaError = v
+	}
+	if len(errs) > 0 {
+		return newPayloadValidationError(errs)
+	}
+	return nil
+}
+
+// MarshalJSON validates m, then serializes it to JSON, returning a
+// PayloadValidationError if validation fails.
+func (m WriteError) MarshalJSON() ([]byte, error) {
+	var errs []Violation
+	addViolations(&errs, m.Validate())
+	out := map[string]json.RawMessage{}
+	marshalField(out, "topic", m.Topic, &errs)
+	marshalField(out, "kafkaError", m.KafkaError, &errs)
+	if len(errs) > 0 {
+		return nil, newPayloadValidationError(errs)
+	}
+	return json.Marshal(out)
+}
+
 // WriteInput One message to write.
 type WriteInput struct {
 	// Topic The topic to write to. It must be one the Outbound Connector allows

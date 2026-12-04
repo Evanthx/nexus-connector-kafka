@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nexus-rpc/sdk-go/nexus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/temporalio/nexus-connector-kafka/generated/kafkaapi"
@@ -129,11 +130,16 @@ func values(recs []*kgo.Record) []string {
 	return out
 }
 
-func requireErrorType(t *testing.T, err error, errType string) {
+// requireFinalWriteError checks that a caller's err is a final Nexus handler error of type
+// handlerType, whose ApplicationError cause has no error type of the connector's own and want as
+// its one detail.
+func requireFinalWriteError(t *testing.T, err error, handlerType nexus.HandlerErrorType, want kafkaapi.WriteError) {
 	t.Helper()
-	var appErr *temporal.ApplicationError
-	require.ErrorAs(t, err, &appErr)
-	require.Equal(t, errType, appErr.Type(), err.Error())
+	var he *nexus.HandlerError
+	require.ErrorAs(t, err, &he, err.Error())
+	require.Equal(t, handlerType, he.Type)
+	require.False(t, he.Retryable())
+	requireWriteError(t, err, true, want)
 }
 
 // A caller in another namespace writes messages through the Outbound Connector, and they reach the
@@ -163,8 +169,9 @@ func TestEndToEnd_Write(t *testing.T) {
 }
 
 // A write Kafka refuses for good, here a topic the Outbound Connector isn't authorized to write,
-// fails the caller's operation at once with Rejected: it isn't retried.
-func TestEndToEnd_Rejected(t *testing.T) {
+// fails the caller's operation at once with a final INTERNAL handler error naming Kafka's error: it
+// isn't retried.
+func TestEndToEnd_Refused(t *testing.T) {
 	h := newHarness(t)
 	cfg, refused := testenv.Refusing(t, func(int32) bool { return true }, kerr.TopicAuthorizationFailed)
 	h.serve(t, nexuscaller.Endpoint, testTaskQueue, cfg)
@@ -174,7 +181,8 @@ func TestEndToEnd_Rejected(t *testing.T) {
 		writeWithin, nexuscaller.Endpoint, in, time.Minute)
 	require.NoError(t, err)
 	err = run.Get(context.Background(), nil)
-	requireErrorType(t, err, ErrorTypeRejected)
+	requireFinalWriteError(t, err, nexus.HandlerErrorTypeInternal,
+		kafkaapi.WriteError{Topic: testenv.Topic, KafkaError: "TOPIC_AUTHORIZATION_FAILED"})
 	require.Contains(t, err.Error(), "TOPIC_AUTHORIZATION_FAILED")
 	require.Equal(t, 1, refused(), "a rejected write is sent once, not retried")
 }
@@ -221,7 +229,7 @@ func TestEndToEnd_TwoTopics(t *testing.T) {
 }
 
 // A write to a topic the Outbound Connector doesn't allow, even one that exists in Kafka, fails at
-// once with Rejected and writes nothing. The error never lists the topics
+// once with a BAD_REQUEST handler error and writes nothing. The error never lists the topics
 // it does allow.
 func TestEndToEnd_TopicNotAllowed(t *testing.T) {
 	h := start(t)
@@ -230,7 +238,7 @@ func TestEndToEnd_TopicNotAllowed(t *testing.T) {
 		writeWithin, nexuscaller.Endpoint, in, time.Minute)
 	require.NoError(t, err)
 	err = run.Get(context.Background(), nil)
-	requireErrorType(t, err, ErrorTypeRejected)
+	requireFinalWriteError(t, err, nexus.HandlerErrorTypeBadRequest, kafkaapi.WriteError{Topic: testenv.DeadLetterTopic})
 	require.Contains(t, err.Error(), `topic "customers-dead-letters" isn't one this Outbound Connector writes to`)
 	require.NotContains(t, err.Error(), testenv.OrdersTopic, "the allowed topics aren't shown")
 

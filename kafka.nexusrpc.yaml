@@ -73,6 +73,19 @@ $defs:
     required: [partition, offset]
     additionalProperties: false
 
+  WriteError:
+    type: object
+    description: "The details of every error write returns, on the ApplicationError that is the handler error's cause: which topic the write named, and Kafka's error code if Kafka refused it. Nothing was written."
+    properties:
+      topic:
+        type: string
+        description: "The topic the write named"
+      kafkaError:
+        type: string
+        description: "Kafka's error code, such as MESSAGE_TOO_LARGE or TOPIC_AUTHORIZATION_FAILED; empty when the failure didn't come from Kafka, such as a topic the Outbound Connector doesn't write to, or Kafka not answering in time"
+    required: [topic, kafkaError]
+    additionalProperties: false
+
   ReceiveInput:
     type: object
     description: "One message read from Kafka: only its value. Messages whose value is not valid UTF-8 are not delivered; they go to the dead-letter topic."

@@ -111,7 +111,7 @@ func TestWriteOnce_ThirdTryAtHalfway(t *testing.T) {
 	requireWritten(t, cfg, "m")
 }
 
-// After three tries the failure is final: Rejected, with Kafka's error, and nothing was written.
+// After three tries the failure is final, with Kafka's error, and nothing was written.
 func TestWriteOnce_FinalAfterThreeTries(t *testing.T) {
 	w, cfg, refused := refusingFirst(t, 1000)
 	_, took, err := writeValue(t, w, "req", "m", 4*time.Second)
@@ -122,33 +122,55 @@ func TestWriteOnce_FinalAfterThreeTries(t *testing.T) {
 	requireWritten(t, cfg)
 
 	var he *nexus.HandlerError
-	require.ErrorAs(t, handlerError(err), &he)
+	require.ErrorAs(t, handlerError(testTopic, err), &he)
 	require.False(t, he.Retryable())
+	requireWriteError(t, he, true, kafkaapi.WriteError{Topic: testTopic, KafkaError: "UNKNOWN_SERVER_ERROR"})
 }
 
-// Rejected is a final handler error with a Rejected ApplicationError cause and no details; any
-// other error is a retryable UNAVAILABLE one, which the caller's server retries.
+// testTopic is the topic the handler error tests name.
+const testTopic = "orders"
+
+// requireWriteError checks that err's cause is an ApplicationError with no type of the
+// connector's own, the given retryability, and want as its one detail.
+func requireWriteError(t *testing.T, err error, nonRetryable bool, want kafkaapi.WriteError) {
+	t.Helper()
+	var appErr *temporal.ApplicationError
+	require.ErrorAs(t, err, &appErr)
+	require.Empty(t, appErr.Type(), "no error type of the connector's own")
+	require.Equal(t, nonRetryable, appErr.NonRetryable())
+	var got kafkaapi.WriteError
+	require.NoError(t, appErr.Details(&got))
+	require.Equal(t, want, got)
+}
+
+// Every handler error is one of Temporal's own types, with an untyped ApplicationError cause that
+// always has a WriteError detail: a refused write is a final INTERNAL one; anything else is a
+// retryable UNAVAILABLE one, which the caller's server retries, with no Go error types leaking
+// into its cause.
 func TestHandlerError(t *testing.T) {
 	rejected := fmt.Errorf("%w: %w", kafka.ErrRejected, kerr.MessageTooLarge)
 	var he *nexus.HandlerError
-	require.ErrorAs(t, handlerError(rejected), &he)
+	require.ErrorAs(t, handlerError(testTopic, rejected), &he)
+	require.Equal(t, nexus.HandlerErrorTypeInternal, he.Type)
 	require.False(t, he.Retryable())
 	require.Contains(t, he.Message, "MESSAGE_TOO_LARGE")
-	var appErr *temporal.ApplicationError
-	require.ErrorAs(t, he, &appErr)
-	require.Equal(t, ErrorTypeRejected, appErr.Type())
-	require.True(t, appErr.NonRetryable())
-	require.False(t, appErr.HasDetails())
+	requireWriteError(t, he, true, kafkaapi.WriteError{Topic: testTopic, KafkaError: "MESSAGE_TOO_LARGE"})
 
-	transient := errors.New("REQUEST_TIMED_OUT")
-	require.ErrorAs(t, handlerError(transient), &he)
+	transient := fmt.Errorf("write: %w", errors.New("REQUEST_TIMED_OUT"))
+	require.ErrorAs(t, handlerError(testTopic, transient), &he)
 	require.True(t, he.Retryable())
 	require.Equal(t, nexus.HandlerErrorTypeUnavailable, he.Type)
-	require.ErrorIs(t, he, transient)
-	require.NotErrorAs(t, he, &appErr, "no Rejected cause")
+	require.Equal(t, "write: REQUEST_TIMED_OUT", he.Message)
+	requireWriteError(t, he, false, kafkaapi.WriteError{Topic: testTopic})
+	require.NotErrorIs(t, he, transient, "the Go error isn't carried as a cause")
+
+	retriable := fmt.Errorf("write: %w", kerr.NotLeaderForPartition)
+	require.ErrorAs(t, handlerError(testTopic, retriable), &he)
+	require.True(t, he.Retryable())
+	requireWriteError(t, he, false, kafkaapi.WriteError{Topic: testTopic, KafkaError: "NOT_LEADER_FOR_PARTITION"})
 }
 
-// A write to a topic not on the list is Rejected before anything is sent to Kafka, and its message
+// A write to a topic not on the list is a bad request, refused before anything is sent to Kafka, and its message
 // never shows the topics that are allowed.
 func TestWrite_TopicNotAllowed(t *testing.T) {
 	writer, err := kafka.NewWriter(kafka.Config{Brokers: []string{"127.0.0.1:1"}}) // never reached
@@ -161,13 +183,13 @@ func TestWrite_TopicNotAllowed(t *testing.T) {
 	require.Error(t, err)
 
 	var he *nexus.HandlerError
-	require.ErrorAs(t, handlerError(err), &he)
+	require.ErrorAs(t, handlerError("payroll", err), &he)
+	require.Equal(t, nexus.HandlerErrorTypeBadRequest, he.Type)
 	require.False(t, he.Retryable())
 	var appErr *temporal.ApplicationError
 	require.ErrorAs(t, he, &appErr)
-	require.Equal(t, ErrorTypeRejected, appErr.Type())
 	require.Equal(t, `topic "payroll" isn't one this Outbound Connector writes to`, appErr.Message())
 	require.NotContains(t, he.Message, "orders")
 	require.NotContains(t, he.Message, "billing")
-	require.False(t, appErr.HasDetails())
+	requireWriteError(t, he, true, kafkaapi.WriteError{Topic: "payroll"})
 }

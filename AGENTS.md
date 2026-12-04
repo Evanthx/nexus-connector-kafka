@@ -10,7 +10,7 @@ full user-facing documentation; this file has what you need to act, and the mist
 | [`docs/clients.md`](docs/clients.md) | The contract, and generating typed clients for Go, Python, TypeScript, and Java. |
 | [`docs/how-it-works.md`](docs/how-it-works.md) | Folders, the contract, the Outbound Connector and the Inbound Connector in depth, cost, possible future changes. |
 | [`docs/encryption.md`](docs/encryption.md) | Encrypting every payload with the user's codec (codec server or compiled in), what is and isn't encrypted, the encrypted demo. |
-| [`docs/troubleshooting.md`](docs/troubleshooting.md) | Startup diagnostics, error types, consumer group rules, known limitations. |
+| [`docs/troubleshooting.md`](docs/troubleshooting.md) | Startup diagnostics, errors, consumer group rules, known limitations. |
 | [`RELEASING.md`](RELEASING.md) | Releasing a version: bump `version/version.go`, then the Prepare release and Publish release workflows. |
 
 ## What this is
@@ -257,25 +257,32 @@ caller's Temporal server gives a deadline (10 seconds by default, server dynamic
 `component.nexusoperations.request.timeout`). The write stops waiting for Kafka 1 second before it,
 to reply with the reason.
 
-- **Refused for good**: the operation fails at once, not retried, with Kafka's message and an
-  `ApplicationError` of type `Rejected` as the cause (find it with `errors.As`; it has no details).
-  Kafka refused the message for good (such as one over the broker's size limit, or
-  `TOPIC_AUTHORIZATION_FAILED`), or the write named a topic not in `KAFKA_TOPICS` (message
-  `topic "x" isn't one this Outbound Connector writes to`; the allowlist is never shown to
-  callers). Nothing was written. Fix it before resending.
+Every error is a Nexus handler error with one of Temporal's own handler error types; there is no
+error type of the connector's own. Its cause is an `ApplicationError` with an empty type and always
+one detail, a `kafkaapi.WriteError`: `topic`, and `kafkaError`, Kafka's error code (empty when the
+failure didn't come from Kafka).
+
+- **Topic not allowed**: a `BAD_REQUEST` handler error, not retried, when the write named a topic
+  not in `KAFKA_TOPICS` (message `topic "x" isn't one this Outbound Connector writes to`; the
+  allowlist is never shown to callers). Nothing was written.
+- **Refused for good**: a non-retryable `INTERNAL` handler error, with Kafka's message, when Kafka
+  refused the message for good (such as one over the broker's size limit, `MESSAGE_TOO_LARGE`, or
+  `TOPIC_AUTHORIZATION_FAILED`). Nothing was written. Fix it before resending.
 
   ```go
   var appErr *temporal.ApplicationError
-  if errors.As(err, &appErr) && appErr.Type() == "Rejected" {
-      // the message wasn't written; appErr.Error() has Kafka's reason
+  if errors.As(err, &appErr) && appErr.NonRetryable() {
+      var details kafkaapi.WriteError
+      _ = appErr.Details(&details)
+      // the message wasn't written; details.KafkaError is Kafka's code, such as MESSAGE_TOO_LARGE
   }
   ```
 - **Before giving up, a write tries again within the same attempt** if it failed with an error kgo
   marks final but that a moment later can pass (`UNKNOWN_SERVER_ERROR`, the idempotent producer's
   sequence and epoch errors): once at once, then once more halfway to the attempt's deadline if
-  that is still ahead. If it still fails, it is `Rejected`.
+  that is still ahead. If it still fails, it is refused for good.
 - **Anything else** (Kafka unreachable, slow, or not acknowledging): a retryable `UNAVAILABLE`
-  handler error. The caller's Temporal server retries it with its own backoff (1 second, growing to
+  handler error, with the same kind of cause and details. The caller's Temporal server retries it with its own backoff (1 second, growing to
   at most 1 hour between attempts; `component.nexusoperations.retryPolicy.*`) until the caller's
   Nexus operation times out. The caller then gets a timeout error (`operation timed out (type:
   ScheduleToClose)`), not the Kafka error. While it retries, the reason is the last attempt's
@@ -336,7 +343,7 @@ Needs Go SDK v1.50 or later (the standalone Nexus client).
   `generated/kafkaapi`; never edit generated code by hand. Optional fields become pointers. nexgen
   only accepts object inputs, which is why `receive` takes `ReceiveInput{value}`, not a bare string.
 - `kafka/` has no Temporal imports; keep it that way. It returns sentinel errors
-  (`ErrRejected`) that the Outbound Connector maps to an `ApplicationError`. Both programs share it.
+  (`ErrRejected`) that the Outbound Connector maps to a Nexus handler error. Both programs share it.
 - **A new environment variable goes in the settings file only**: a `settings.Define` with its
   help, default, required and check, in a section of `setup.Inbound` and/or `setup.Outbound` in
   `setup/settings.go`, or, for a Kafka variable both programs read, in `setup.KafkaSection` in
@@ -435,7 +442,7 @@ Needs Go SDK v1.50 or later (the standalone Nexus client).
 **`outbound/`**
 - One process serves the topics in `KAFKA_TOPICS` behind one endpoint. `topicWriter` holds them as
   a set; `write` refuses any other topic with `topicNotAllowed` before sending anything, which
-  `handlerError` maps to `Rejected`. Its message never lists the allowed topics.
+  `handlerError` maps to `BAD_REQUEST`. Its message never lists the allowed topics.
 - `write` is a synchronous Nexus operation (`nexus.NewSyncOperation` in `service.go`), with no
   activity or workflow. One worker on `NEXUS_TASK_QUEUE` serves the Nexus service; nothing is
   registered as an activity. It writes with a deadline `replyMargin` (1 second) before the Nexus
@@ -451,10 +458,12 @@ Needs Go SDK v1.50 or later (the standalone Nexus client).
 - `topicWriter.writeOnce` (`write.go`) makes up to three tries within the attempt while the error
   is `RetrySoon` (at once, then at halfway to the deadline); one left after the last try wraps
   `ErrRejected`.
-- `handlerError` (`errors.go`) maps `kafka.ErrRejected` and `topicNotAllowed` to a non-retryable
-  handler error with a `Rejected` `ApplicationError` cause (no details), and anything else to a
-  retryable `UNAVAILABLE` one, which the caller's server retries
-  until the caller's operation times out.
+- `handlerError` (`errors.go`) maps `topicNotAllowed` to `BAD_REQUEST`, `kafka.ErrRejected` to a
+  non-retryable `INTERNAL` handler error, and anything else to a retryable `UNAVAILABLE` one. Each
+  has an `ApplicationError` cause with an empty type and a `WriteError` detail (Kafka's code from
+  the wrapped `*kerr.Error`); the Go error itself is never the cause, since Temporal would type each
+  wrapped layer with its Go type name. The caller's server retries the `UNAVAILABLE` one until the
+  caller's operation times out.
 
 **`setup/`**
 - `setup/settings.go` declares `Inbound` and `Outbound`, the `settings.Program` of each: every
