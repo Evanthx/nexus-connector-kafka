@@ -11,6 +11,7 @@ full user-facing documentation; this file has what you need to act, and the mist
 | [`docs/how-it-works.md`](docs/how-it-works.md) | Folders, the contract, the Outbound Connector and the Inbound Connector in depth, cost, possible future changes. |
 | [`docs/encryption.md`](docs/encryption.md) | Encrypting every payload with the user's codec (codec server or compiled in), what is and isn't encrypted, the encrypted demo. |
 | [`docs/troubleshooting.md`](docs/troubleshooting.md) | Startup diagnostics, error types, consumer group rules, known limitations. |
+| [`RELEASING.md`](RELEASING.md) | Releasing a version: bump `version/version.go`, then the Prepare release and Publish release workflows. |
 
 ## What this is
 
@@ -317,7 +318,8 @@ make generate          # regenerate generated/kafkaapi from kafka.nexusrpc.yaml 
 make docs              # regenerate docs/setup.md's tables of environment variables from the settings files
 make configui          # serve the setup page on http://localhost:8090
 make lint              # golangci-lint
-make ci                # vet, workflowcheck, lint, test
+make version           # print version/version.go's Version, failing unless it is a valid release version
+make ci                # version, vet, workflowcheck, lint, test
 ```
 
 Needs Go SDK v1.50 or later (the standalone Nexus client).
@@ -346,6 +348,9 @@ Needs Go SDK v1.50 or later (the standalone Nexus client).
 - Add a new setting to the program's startup report too (`config.report` in `inbound/config.go`,
   `config.report` in `outbound/config.go`, built with `report.Format` and `report.Env`). The
   report never shows the password.
+- **Releases are made by the release workflows, never by hand**: don't push a `v*` tag or
+  publish a draft release. To release, bump `Version` in `version/version.go` in a pull request,
+  then follow [RELEASING.md](RELEASING.md).
 - For a test that guards a fix, revert the fix and confirm the test fails before calling it done.
   Existing guard tests were checked this way.
 - **`nexus-connector-shared/` is the same in every Go connector repo** (apart from the module path).

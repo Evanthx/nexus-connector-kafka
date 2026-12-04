@@ -185,6 +185,7 @@ See [How it works](docs/how-it-works.md) for more detail.
   encrypted, with your codec server or a codec compiled in, and trying it in the demo.
 - [Troubleshooting](docs/troubleshooting.md): startup diagnostics, error types, consumer group
   rules, and known limitations.
+- [Releasing](RELEASING.md): how to release a new version.
 
 AI agents: see [AGENTS.md](AGENTS.md) for how to set up and run the Kafka connector, and how the code
 works.
