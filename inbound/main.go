@@ -66,7 +66,7 @@ func run() error {
 
 	var deadLetters *kafka.Writer
 	if slices.ContainsFunc(cfg.routes, func(r setup.Route) bool { return !r.DeleteDeadLetters }) {
-		if deadLetters, err = kafka.NewWriter(cfg.kafka); err != nil {
+		if deadLetters, err = kafka.NewDeadLetterWriter(ctx, cfg.kafka, deadLetterTopics(cfg.routes)); err != nil {
 			return err
 		}
 		defer deadLetters.Close()
@@ -143,4 +143,15 @@ func newSender(c client.Client, route setup.Route, logger *slog.Logger) (nexusse
 		return nil, err
 	}
 	return nexussend.NewRetrying(nexus, nexussend.Backoff, logger), nil
+}
+
+// deadLetterTopics are the dead-letter topics routes write to, once each.
+func deadLetterTopics(routes []setup.Route) []string {
+	var topics []string
+	for _, r := range routes {
+		if !r.DeleteDeadLetters && !slices.Contains(topics, r.DeadLetterTopic) {
+			topics = append(topics, r.DeadLetterTopic)
+		}
+	}
+	return topics
 }

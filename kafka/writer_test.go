@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/temporalio/nexus-connector-kafka/kafka"
 	"github.com/temporalio/nexus-connector-kafka/test/testenv"
+	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
@@ -110,4 +111,35 @@ func consume(t *testing.T, cfg kafka.Config, n int) []*kgo.Record {
 		out = append(out, f.Records()...)
 	}
 	return out
+}
+
+// The dead-letter writer allows a record as large as its topic's max.message.bytes, so a dead letter
+// for a record Kafka accepted, larger than kgo's default batch limit (about 1 MB), is written. The
+// ordinary writer, with kgo's default, refuses it.
+func TestDeadLetterWriter_TopicsOwnLimit(t *testing.T) {
+	cfg := testenv.Kafka(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	admin, err := kgo.NewClient(kgo.SeedBrokers(cfg.Brokers...))
+	require.NoError(t, err)
+	defer admin.Close()
+	limit := "4194304"
+	resp, err := kadm.NewClient(admin).AlterTopicConfigs(ctx, []kadm.AlterConfig{{Name: "max.message.bytes", Value: &limit}}, testenv.DeadLetterTopic)
+	require.NoError(t, err)
+	for _, r := range resp {
+		require.NoError(t, r.Err)
+	}
+	big := func() *kgo.Record {
+		return &kgo.Record{Topic: testenv.DeadLetterTopic, Value: make([]byte, 2<<20)}
+	}
+
+	w, err := kafka.NewWriter(cfg)
+	require.NoError(t, err)
+	defer w.Close()
+	require.ErrorIs(t, w.Write(ctx, big()), kerr.MessageTooLarge)
+
+	dl, err := kafka.NewDeadLetterWriter(ctx, cfg, []string{testenv.DeadLetterTopic})
+	require.NoError(t, err)
+	defer dl.Close()
+	require.NoError(t, dl.Write(ctx, big()))
 }

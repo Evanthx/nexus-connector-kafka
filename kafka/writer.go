@@ -4,9 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
+	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
@@ -33,6 +37,65 @@ func NewWriter(cfg Config) (*Writer, error) {
 		return nil, fmt.Errorf("create Kafka producer: %w", err)
 	}
 	return &Writer{client: client}, nil
+}
+
+// defaultMaxMessageBytes is kgo's default limit on a record batch, and Kafka's on a message.
+const defaultMaxMessageBytes = 1_000_012
+
+// NewDeadLetterWriter connects to the brokers in cfg, as NewWriter does, allowing a record in each
+// of topics as large as that topic's max.message.bytes: a dead letter is the record read, which
+// Kafka accepted, plus headers, so kgo's default limit (about 1 MB) would refuse a larger one that
+// its topic allows. It reads the topics' settings from Kafka, so call it once they exist. If it
+// can't (such as without permission to describe their configs), it logs a warning and uses kgo's
+// default.
+func NewDeadLetterWriter(ctx context.Context, cfg Config, topics []string) (*Writer, error) {
+	limits, err := maxMessageBytes(ctx, cfg, topics)
+	if err != nil {
+		slog.Warn("Can't read the dead-letter topics' max.message.bytes, so dead letters over about 1 MB will be refused",
+			"topics", strings.Join(topics, ","), "error", err)
+	}
+	limit := func(topic string) int32 {
+		if v, ok := limits[topic]; ok {
+			return v
+		}
+		return defaultMaxMessageBytes
+	}
+	client, err := kgo.NewClient(cfg.clientOpts(kgo.MetadataMinAge(writerMetadataMinAge), kgo.ProducerBatchMaxBytesFn(limit))...)
+	if err != nil {
+		return nil, fmt.Errorf("create Kafka producer: %w", err)
+	}
+	return &Writer{client: client}, nil
+}
+
+// maxMessageBytes is each topic's max.message.bytes, as Kafka reports it (the broker's default
+// when the topic sets none), within the range kgo accepts.
+func maxMessageBytes(ctx context.Context, cfg Config, topics []string) (map[string]int32, error) {
+	admin, err := kgo.NewClient(cfg.clientOpts()...)
+	if err != nil {
+		return nil, fmt.Errorf("create Kafka client: %w", err)
+	}
+	defer admin.Close()
+	configs, err := kadm.NewClient(admin).DescribeTopicConfigs(ctx, topics...)
+	if err != nil {
+		return nil, fmt.Errorf("read the settings of topics %v: %w", topics, err)
+	}
+	limits := make(map[string]int32, len(topics))
+	for _, rc := range configs {
+		if rc.Err != nil {
+			return nil, fmt.Errorf("read the settings of topic %q: %w", rc.Name, rc.Err)
+		}
+		for _, c := range rc.Configs {
+			if c.Key != "max.message.bytes" || c.Value == nil {
+				continue
+			}
+			v, err := strconv.ParseInt(*c.Value, 10, 32)
+			if err != nil {
+				return nil, fmt.Errorf("topic %q's max.message.bytes, %q, isn't a number", rc.Name, *c.Value)
+			}
+			limits[rc.Name] = int32(min(max(v, 512), 1<<30))
+		}
+	}
+	return limits, nil
 }
 
 // Write writes rec and waits for Kafka to acknowledge it. On success Kafka has set rec's partition

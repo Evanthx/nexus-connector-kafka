@@ -159,6 +159,13 @@ says "not valid UTF-8"), and one too large for an operation's input. Every other
 forever. The route waits rather than drain working messages into dead letters; the other routes
 carry on. Read the Inbound Connector's log, for the route's `topic=`, to diagnose a stalled stream.
 
+A dead letter Kafka refuses for good, such as one over the dead-letter topic's `max.message.bytes`
+(`MESSAGE_TOO_LARGE`), stalls its route too: the message is never dropped. The log says `Kafka refused
+the dead letter for good`. Raise the dead-letter topic's `max.message.bytes` to at least the streamed
+topic's, then restart the Inbound Connector, or set the route's `deleteDeadLetters`. The Inbound
+Connector reads each dead-letter topic's `max.message.bytes` at startup and allows records that
+large.
+
 An error a route can't recover from, such as its Kafka client closing, stops every route: each
 leaves its consumer group, and the process exits with the error, for your process manager to
 restart.

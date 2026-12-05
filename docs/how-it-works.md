@@ -108,7 +108,8 @@ attaches to its operation or counts as delivered.
 
 **The dead-letter topic.** A message goes to the route's `deadLetterTopic` when no retry could deliver
 it: its value isn't valid UTF-8, so it can't be sent as a string (it is never sent), or the server
-refuses it as too large ("exceeds size limit"). The dead letter keeps the message's key, value and
+refuses it as too large ("exceeds size limit", or gRPC's own "message larger than max", which comes
+first for a large enough input). The dead letter keeps the message's key, value and
 headers, and adds headers saying where it came from and why. Set a route's `deleteDeadLetters` to `true` to delete undeliverable
 messages instead. Every other error (Temporal unreachable, missing endpoint, etc.) is retried with
 backoff until it works. The stream waits rather than drain into dead letters.

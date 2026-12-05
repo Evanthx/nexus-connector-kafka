@@ -426,7 +426,9 @@ Needs Go SDK v1.50 or later (the standalone Nexus client).
 
 **`inbound/`**
 - `main.run` builds one `reader` per route (`newReader`: its own `GroupMember`, sender from
-  `newSender`, and logger `With("topic", ...)`; one dead-letter `Writer` shared) after `Ready` waits
+  `newSender`, and logger `With("topic", ...)`; one dead-letter `Writer` shared, from `kafka.NewDeadLetterWriter`, whose limit on a record is each
+  dead-letter topic's `max.message.bytes`, not kgo's default of about 1 MB, so a dead letter for any
+  record Kafka accepted fits; if it can't read the topics' configs it warns and keeps the default) after `Ready` waits
   for every route's topics, then `runReaders` runs them under `errgroup.WithContext`: the first
   error cancels the rest, and each reader closes its member (leaving its group) before
   `runReaders` returns.
@@ -439,10 +441,14 @@ Needs Go SDK v1.50 or later (the standalone Nexus client).
   `Retrying` around `Nexus`, one per route. There is no rate limit.
 - Only two things go to the dead-letter topic: a message whose value isn't valid UTF-8
   (`errNotUTF8`, checked before sending), and a message whose start the server refuses with an
-  `InvalidArgument` saying the input exceeds the size limit (`refusedAsTooLarge`). The check is
-  local because gRPC's own too-large error is an internal SDK type. Every other error retries forever, so an outage stalls
+  `InvalidArgument` saying the input exceeds the size limit, or that gRPC refuses as larger than its
+  message limit (`ResourceExhausted` with no cause, "message larger than max"), which comes first for
+  a large enough input (`refusedAsTooLarge`). Throttling and quotas (`ResourceExhausted` with a
+  cause) are retried. Every other error retries forever, so an outage stalls
   the stream instead of draining it into dead letters. A route's `deleteDeadLetters`
-  makes `deadLetter` log and skip instead.
+  makes `deadLetter` log and skip instead. A dead letter Kafka refuses for good (`ErrRejected`, such
+  as `MESSAGE_TOO_LARGE`) is logged as such, with the fix, and retried: the message is never dropped,
+  so the route waits, uncommitted, until the topic is fixed and the program restarted.
 - `reportStatus` (`status.go`) logs, per route, `Waiting for messages` with the member's partitions every
   `INBOUND_STATUS_INTERVAL` (5m; 0 off) in which nothing was delivered.
 - The operation ID (`operationid.go`) is `kafka-<source>-<partition>-<offset>`. `sourceKey` hashes cluster ID,

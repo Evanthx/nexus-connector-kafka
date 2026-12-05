@@ -159,7 +159,15 @@ func (r *reader) deadLetter(ctx context.Context, rec kafka.Record, reason error)
 		if err == nil {
 			return nil
 		}
-		r.logger.Error("Could not write to the dead-letter topic; retrying", "attempt", attempt, "error", err)
+		if errors.Is(err, kafka.ErrRejected) {
+			// Retrying won't change it, but the message must not be dropped: the route waits here,
+			// uncommitted, until the topic is fixed and the Inbound Connector restarted.
+			r.logger.Error("Kafka refused the dead letter for good, so this route can't go on: fix the dead-letter topic "+
+				"(for MESSAGE_TOO_LARGE, raise its max.message.bytes to at least the topic's), then restart, or set deleteDeadLetters; retrying",
+				"attempt", attempt, "deadLetterTopic", r.deadLetterTopic, "partition", rec.Partition, "offset", rec.Offset, "error", err)
+		} else {
+			r.logger.Error("Could not write to the dead-letter topic; retrying", "attempt", attempt, "error", err)
+		}
 		if err := r.sleep(ctx, attempt); err != nil {
 			return err
 		}
