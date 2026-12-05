@@ -1,4 +1,4 @@
-package main
+package outbound
 
 import (
 	"context"
@@ -7,9 +7,7 @@ import (
 
 	"github.com/nexus-rpc/sdk-go/nexus"
 	"github.com/temporalio/nexus-connector-kafka/generated/kafkaapi"
-	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/temporalnexus"
-	"go.temporal.io/sdk/worker"
 )
 
 // replyMargin is how long before the Nexus request's deadline a write stops waiting for Kafka, so
@@ -44,12 +42,4 @@ func newService(w *topicWriter) *nexus.Service {
 	svc := nexus.NewService(kafkaapi.KafkaService.ServiceName)
 	svc.MustRegister(write)
 	return svc
-}
-
-// newWorker creates the Outbound Connector's worker. It polls taskQueue, which the Nexus endpoint
-// targets, and serves the Nexus service.
-func newWorker(c client.Client, taskQueue string, w *topicWriter) worker.Worker {
-	wk := worker.New(c, taskQueue, worker.Options{})
-	wk.RegisterNexusService(newService(w))
-	return wk
 }

@@ -13,6 +13,8 @@ import (
 	"os"
 	"strings"
 
+	"github.com/temporalio/nexus-connector-kafka/kafka/outbound"
+	"github.com/temporalio/nexus-connector-kafka/nexus-connector-shared/nexushost"
 	"github.com/temporalio/nexus-connector-kafka/nexus-connector-shared/settings"
 	"github.com/temporalio/nexus-connector-kafka/setup"
 )
@@ -24,7 +26,7 @@ const (
 )
 
 // programs are the programs whose variables the docs list, in order.
-var programs = []*settings.Program{setup.Inbound, setup.Outbound}
+var programs = []*settings.Program{setup.Inbound, nexushost.Program(outbound.Connector{})}
 
 func main() {
 	path := flag.String("file", "docs/setup.md", "the Markdown file to update")

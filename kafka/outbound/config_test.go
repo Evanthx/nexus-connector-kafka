@@ -1,10 +1,11 @@
-package main
+package outbound
 
 import (
 	"maps"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/temporalio/nexus-connector-kafka/nexus-connector-shared/nexushost"
 	"github.com/temporalio/nexus-connector-kafka/nexus-connector-shared/settings"
 	"go.temporal.io/sdk/client"
 )
@@ -16,23 +17,33 @@ func kafkaEnv(vars settings.Map) settings.Map {
 	return env
 }
 
-func TestConfigFrom(t *testing.T) {
-	_, s, err := configFrom(kafkaEnv(settings.Map{"NEXUS_TASK_QUEUE": "nexus-connector-kafka-orders"}))
-	require.NoError(t, err)
-	require.Equal(t, "nexus-connector-kafka-orders", s.taskQueue)
+// load checks every variable the Outbound Connector reads in env, as nexushost does, and builds
+// it.
+func load(t *testing.T, env settings.Map) (*instance, error) {
+	t.Helper()
+	vals, err := nexushost.Program(Connector{}).Load(env)
+	if err != nil {
+		return nil, err
+	}
+	inst, err := Connector{}.New(vals, env)
+	if err != nil {
+		return nil, err
+	}
+	t.Cleanup(func() { _ = inst.Close() })
+	return inst.(*instance), nil
 }
 
-// configFrom collects all invalid values in one error rather than stopping at the first.
-func TestConfigFrom_ReportsEveryInvalidValue(t *testing.T) {
-	_, _, err := configFrom(settings.Map{})
-	require.EqualError(t, err, "set KAFKA_BROKERS: the Kafka brokers, as comma-separated host:port\n"+
-		"set KAFKA_TOPICS: the topics callers may write to, comma-separated\n"+
-		"set NEXUS_TASK_QUEUE: the task queue the Outbound Connector's Nexus endpoint targets")
+// Loading collects all invalid values in one error rather than stopping at the first.
+func TestLoad_ReportsEveryInvalidValue(t *testing.T) {
+	_, err := load(t, settings.Map{})
+	require.EqualError(t, err, "set NEXUS_TASK_QUEUE: the task queue the Outbound Connector's Nexus endpoint targets\n"+
+		"set KAFKA_BROKERS: the Kafka brokers, as comma-separated host:port\n"+
+		"set KAFKA_TOPICS: the topics callers may write to, comma-separated")
 }
 
 // The task queue has no default: unset, the Outbound Connector won't start.
-func TestConfigFrom_TaskQueueRequired(t *testing.T) {
-	_, _, err := configFrom(kafkaEnv(nil))
+func TestLoad_TaskQueueRequired(t *testing.T) {
+	_, err := load(t, kafkaEnv(nil))
 	require.EqualError(t, err, "set NEXUS_TASK_QUEUE: the task queue the Outbound Connector's Nexus endpoint targets")
 }
 
@@ -42,12 +53,12 @@ func TestReport(t *testing.T) {
 		"KAFKA_USERNAME": "connector", "KAFKA_PASSWORD": "secret-password",
 		"NEXUS_TASK_QUEUE": "nexus-connector-kafka-orders",
 	})
-	cfg, s, err := configFrom(env)
+	inst, err := load(t, env)
 	require.NoError(t, err)
-	report := s.report(env, cfg, client.Options{Namespace: "connectors", HostPort: "localhost:7233"})
+	report := nexushost.Report(env, "nexus-connector-kafka-orders", client.Options{Namespace: "connectors", HostPort: "localhost:7233"}, inst)
 	require.NotContains(t, report, "secret-password")
 	require.Contains(t, report, "with the operation write")
-	require.Contains(t, report, `point this Outbound Connector's Nexus endpoint at it`)
+	require.Contains(t, report, `point the Outbound Connector's Nexus endpoint at it`)
 	require.Regexp(t, `NEXUS_TASK_QUEUE +nexus-connector-kafka-orders\n`, report)
 	require.Contains(t, report, "with no activity")
 	require.Regexp(t, `KAFKA_TOPICS +orders,billing\n`, report)
@@ -57,12 +68,12 @@ func TestReport(t *testing.T) {
 
 // KAFKA_TOPICS is exact names: an empty entry, a duplicate, or a name Kafka doesn't allow is an
 // error, each reported. A name starting with _ is allowed.
-func TestConfigFrom_Topics(t *testing.T) {
-	_, s, err := configFrom(kafkaEnv(settings.Map{"KAFKA_TOPICS": "_private, orders", "NEXUS_TASK_QUEUE": "q"}))
+func TestLoad_Topics(t *testing.T) {
+	inst, err := load(t, kafkaEnv(settings.Map{"KAFKA_TOPICS": "_private, orders", "NEXUS_TASK_QUEUE": "q"}))
 	require.NoError(t, err)
-	require.Equal(t, []string{"_private", "orders"}, s.topics)
+	require.Equal(t, []string{"_private", "orders"}, inst.topics)
 
-	_, _, err = configFrom(kafkaEnv(settings.Map{"KAFKA_TOPICS": "orders,,billing,orders,bad*name,..", "NEXUS_TASK_QUEUE": "q"}))
+	_, err = load(t, kafkaEnv(settings.Map{"KAFKA_TOPICS": "orders,,billing,orders,bad*name,..", "NEXUS_TASK_QUEUE": "q"}))
 	require.EqualError(t, err, "KAFKA_TOPICS: entry 2 is empty; remove the extra comma\n"+
 		`KAFKA_TOPICS lists "orders" twice`+"\n"+
 		`KAFKA_TOPICS: topic name "bad*name" has characters Kafka doesn't allow: use letters, digits, '.', '_' and '-'`+"\n"+

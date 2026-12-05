@@ -361,7 +361,7 @@ gRPC headers sent with every call to Temporal: `TEMPORAL_GRPC_META_<NAME>` sends
 | Variable | Required | Default | Meaning |
 |---|---|---|---|
 | `TEMPORAL_ADDRESS` |  | localhost:7233 | The Temporal frontend's `host:port`; for Temporal Cloud, the namespace's gRPC endpoint. The Temporal SDK's `envconfig` reads this and every variable below as the `temporal` CLI does: each one that is set overrides the profile file's value. See [Connecting to Temporal Cloud](#connecting-to-temporal-cloud). |
-| `TEMPORAL_NAMESPACE` | unless the profile file sets it |  | The namespace the program runs in. The Inbound Connector needs standalone Nexus operations enabled in it; the Outbound Connector needs nothing extra. There is no default: the program won't start unless this or the profile file sets it. |
+| `TEMPORAL_NAMESPACE` | unless the profile file sets it |  | The namespace the Inbound Connector runs in. It needs standalone Nexus operations enabled. There is no default: the Inbound Connector won't start unless this or the profile file sets it. |
 | `TEMPORAL_API_KEY` (secret) |  | none | An API key, for a Temporal Cloud namespace that uses API key authentication. Turns on TLS unless `TEMPORAL_TLS` is `false`. |
 | `TEMPORAL_PROFILE` |  | default | The profile to read from the profile file. If it is set and the file has no such profile, the program can't connect; `default` may be missing. |
 | `TEMPORAL_CONFIG_FILE` |  | temporalio/temporal.toml in the user's config directory | The profile file, which `temporal config set` writes. A missing file is fine: only the variables apply. The user's config directory is `~/.config` on Linux (or `$XDG_CONFIG_HOME`) and `~/Library/Application Support` on macOS. |
@@ -388,6 +388,12 @@ gRPC headers sent with every call to Temporal: `TEMPORAL_GRPC_META_<NAME>` sends
 
 **Outbound Connector** (`go run ./outbound`):
 
+### Nexus service
+
+| Variable | Required | Default | Meaning |
+|---|---|---|---|
+| `NEXUS_TASK_QUEUE` | yes |  | The task queue the Outbound Connector polls and its Nexus endpoint targets. There is no default. Give each Outbound Connector in a namespace its own. |
+
 ### Kafka
 
 | Variable | Required | Default | Meaning |
@@ -407,7 +413,13 @@ gRPC headers sent with every call to Temporal: `TEMPORAL_GRPC_META_<NAME>` sends
 | Variable | Required | Default | Meaning |
 |---|---|---|---|
 | `KAFKA_TOPICS` | yes |  | The topics callers may write to, as a comma-separated list of exact names, such as `orders,billing`. A write names its topic; one not on this list is refused as a bad request (`BAD_REQUEST`) and nothing is written. Every topic must exist when the Outbound Connector starts. Topics Kafka marks internal are refused. |
-| `NEXUS_TASK_QUEUE` | yes |  | The task queue the Outbound Connector polls and its Nexus endpoint targets, such as `nexus-connector-kafka`. There is no default. Give each Outbound Connector in a namespace its own. |
+
+### Network
+
+| Variable | Required | Default | Meaning |
+|---|---|---|---|
+| `HTTPS_PROXY` |  | none | *Read by gRPC from the process's environment; also as `https_proxy` when unset or empty.* The proxy for the program's connection to Temporal, such as `http://proxy.example:8080`, or `http://user:password@proxy.example:8080` for a proxy that asks for a password. Kafka brokers are always reached directly, never through it. Connections to `localhost` and loopback addresses never use a proxy. |
+| `NO_PROXY` |  | none | *Read by gRPC from the process's environment; also as `no_proxy` when unset or empty.* Hosts the connection to Temporal reaches without `HTTPS_PROXY`: a comma-separated list of domains (each with its subdomains; with a leading `.`, subdomains only), IP addresses or CIDR ranges, each optionally with a port, or `*` for every host. Kafka doesn't use it. |
 
 ### Temporal
 
@@ -416,7 +428,7 @@ gRPC headers sent with every call to Temporal: `TEMPORAL_GRPC_META_<NAME>` sends
 | Variable | Required | Default | Meaning |
 |---|---|---|---|
 | `TEMPORAL_ADDRESS` |  | localhost:7233 | The Temporal frontend's `host:port`; for Temporal Cloud, the namespace's gRPC endpoint. The Temporal SDK's `envconfig` reads this and every variable below as the `temporal` CLI does: each one that is set overrides the profile file's value. See [Connecting to Temporal Cloud](#connecting-to-temporal-cloud). |
-| `TEMPORAL_NAMESPACE` | unless the profile file sets it |  | The namespace the program runs in. The Inbound Connector needs standalone Nexus operations enabled in it; the Outbound Connector needs nothing extra. There is no default: the program won't start unless this or the profile file sets it. |
+| `TEMPORAL_NAMESPACE` | unless the profile file sets it |  | The namespace the Outbound Connector runs in. The Nexus endpoint must target it and `NEXUS_TASK_QUEUE`. There is no default: the Outbound Connector won't start unless this or the profile file sets it. |
 | `TEMPORAL_API_KEY` (secret) |  | none | An API key, for a Temporal Cloud namespace that uses API key authentication. Turns on TLS unless `TEMPORAL_TLS` is `false`. |
 | `TEMPORAL_PROFILE` |  | default | The profile to read from the profile file. If it is set and the file has no such profile, the program can't connect; `default` may be missing. |
 | `TEMPORAL_CONFIG_FILE` |  | temporalio/temporal.toml in the user's config directory | The profile file, which `temporal config set` writes. A missing file is fine: only the variables apply. The user's config directory is `~/.config` on Linux (or `$XDG_CONFIG_HOME`) and `~/Library/Application Support` on macOS. |
@@ -433,12 +445,5 @@ gRPC headers sent with every call to Temporal: `TEMPORAL_GRPC_META_<NAME>` sends
 | `TEMPORAL_CODEC_ENDPOINT` |  | none: payloads are not encoded | A payload codec server, such as `https://codec.example.com`, to encrypt every payload the program sends to Temporal and decrypt every payload it reads, so data reaches Temporal only encrypted. The same codec server the Temporal UI uses works. The program checks it at startup and waits for it. See [Encryption](encryption.md). |
 | `TEMPORAL_CODEC_AUTH` (secret) |  | none | The `Authorization` header value to send to `TEMPORAL_CODEC_ENDPOINT`, such as `Bearer <token>`. |
 | `TEMPORAL_GRPC_META_<NAME>` (secret) |  |  | The header's value. |
-
-### Network
-
-| Variable | Required | Default | Meaning |
-|---|---|---|---|
-| `HTTPS_PROXY` |  | none | *Read by gRPC from the process's environment; also as `https_proxy` when unset or empty.* The proxy for the program's connection to Temporal, such as `http://proxy.example:8080`, or `http://user:password@proxy.example:8080` for a proxy that asks for a password. Kafka brokers are always reached directly, never through it. Connections to `localhost` and loopback addresses never use a proxy. |
-| `NO_PROXY` |  | none | *Read by gRPC from the process's environment; also as `no_proxy` when unset or empty.* Hosts the connection to Temporal reaches without `HTTPS_PROXY`: a comma-separated list of domains (each with its subdomains; with a leading `.`, subdomains only), IP addresses or CIDR ranges, each optionally with a port, or `*` for every host. Kafka doesn't use it. |
 
 <!-- settings:end -->

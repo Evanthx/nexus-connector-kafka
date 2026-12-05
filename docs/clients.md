@@ -28,8 +28,9 @@ it writes, for one language:
 - the input and output types, which check the contract when they are encoded and decoded, and
 - a service definition you pass to that language's Nexus client.
 
-It doesn't write the call itself; you still use your Temporal SDK's Nexus client, as in the
-[Outbound Connector usage examples](../AGENTS.md#run-the-outbound-connector).
+It doesn't write the call itself; you still use your Temporal SDK's Nexus client, as in
+[Calling the Outbound Connector through Nexus](calling-nexus.md). In Go, the calling plugin makes
+the call for you: see [Calling with the plugin](calling-with-plugin.md).
 
 ## Go
 

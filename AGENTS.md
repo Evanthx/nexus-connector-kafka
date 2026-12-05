@@ -21,7 +21,7 @@ Connector and the Outbound Connector.
 | Program | Use it to | How it reaches Temporal |
 |---|---|---|
 | `inbound/` | Move every message from one or more topics into Temporal as it arrives. | For each route (a topic and its endpoint, in JSON), joins a Kafka consumer group and starts one standalone Nexus operation per message, one message at a time, through the route's Nexus endpoint, on a service you implement: `KafkaMessageReceiver.receive`, whose input is `{value}`: the message's value as a string. One-way: it never receives results. |
-| `outbound/` | Let workflows write to Kafka. | Serves `KafkaService.write` as a Nexus operation behind a Nexus endpoint. Workflows call it, naming a topic on its allowlist (`KAFKA_TOPICS`). |
+| `outbound/` | Let workflows write to Kafka. | Serves `KafkaService.write` as a Nexus operation behind a Nexus endpoint. Workflows call it, naming a topic on its allowlist (`KAFKA_TOPICS`): from Go with the calling plugin (`kafkacaller`), or from any language through Nexus directly. Its code is the `kafka/outbound` package; `outbound/main.go` only calls `nexushost.Main(outbound.Connector{})`. |
 
 Choose by the user's need. To consume a topic, use the Inbound Connector: the Outbound Connector
 only writes. To write to Kafka, use the Outbound Connector. They can run side by side on the same
@@ -151,8 +151,17 @@ selected Temporal profile file sets beside each `TEMPORAL_*` field.
      --description-file ./endpoint-description.md
    ```
 
-3. **Call it from a workflow** with a Nexus client for `KafkaService` on that endpoint.
-   `test/nexuscaller/workflows.go` (`WriterWorkflow`) is a working Go example to copy. `write`
+3. **Call it from a workflow**, one of two ways:
+   - **Go, with the calling plugin**: add `kafkacaller.Plugin("<endpoint>")` to the caller's
+     `worker.Options.Plugins` (not the client's), then `kafkacaller.Write(ctx, kafkaapi.WriteInput{...},
+     workflow.NexusOperationOptions{ScheduleToCloseTimeout: ...})`. `WriterWorkflow` in
+     `test/nexuscaller/workflows.go` is the example. See `docs/calling-with-plugin.md`.
+   - **Any language, through Nexus directly**: a Nexus client for `KafkaService` on that endpoint.
+     nexgen generates typed callers for Go (committed), Java, Python and TypeScript; .NET callers
+     write the types by hand. `DirectWriterWorkflow` is the Go example. See `docs/calling-nexus.md`.
+
+   The plugin doesn't touch codecs: with encryption, the caller's worker needs the same codec as
+   the Outbound Connector. `write`
    writes one message: it takes `{topic, key?, value, headers?}` (`topic` required, one in
    `KAFKA_TOPICS`; `key` and `value` base64 in JSON) and returns `{partition, offset}`. The message
    gets a `dedupe-id` header that stays the same when the write is retried. **Give the call a timeout** (`ScheduleToCloseTimeout`): the caller's Temporal server
@@ -347,8 +356,9 @@ Needs Go SDK v1.50 or later (the standalone Nexus client).
 - **A new environment variable goes in the settings file only**: a `settings.Define` with its
   help, default, required and check, in a section of `setup.Inbound` and/or `setup.Outbound` in
   `setup/settings.go`, or, for a Kafka variable both programs read, in `setup.KafkaSection` in
-  `setup/kafka.go`. Read it with `.From(vals)` in `configFrom` (`inbound/config.go`,
-  `outbound/config.go`), or `setup.Kafka`. Use the shared parse functions (`settings.Text`,
+  `setup/kafka.go`. Read it with `.From(vals)` in `configFrom` (`inbound/config.go`) or
+  `Connector.New` (`kafka/outbound/connector.go`), or `setup.Kafka`. `NEXUS_TASK_QUEUE` and the
+  Outbound Connector's Temporal section belong to `nexushost`, not this repo. Use the shared parse functions (`settings.Text`,
   `settings.PositiveInt`, `settings.Minutes`, ...) where one fits. Then run `make docs`; a test fails while
   docs/setup.md is stale. A rule between variables, such as "`INBOUND_CONFIG` or
   `INBOUND_CONFIG_FILE`, not both", goes in the `Program`'s `Rules`.
@@ -360,7 +370,8 @@ Needs Go SDK v1.50 or later (the standalone Nexus client).
   (`os.Getenv`, `os.LookupEnv`, `os.Environ`, ...): only `nexus-connector-shared/settings/env.go`
   may, and its `nobypass_test.go` fails otherwise.
 - Add a new setting to the program's startup report too (`config.report` in `inbound/config.go`,
-  `config.report` in `outbound/config.go`, built with `report.Format` and `report.Env`). The
+  built with `report.Format` and `report.Env`; `instance.Report` in `kafka/outbound/config.go`,
+  sections built with `report.Env`, which `nexushost` formats). The
   report never shows the password.
 - **Releases are made by the release workflows, never by hand**: don't push a `v*` tag or
   publish a draft release. To release, bump `Version` in `version/version.go` in a pull request,
@@ -439,13 +450,22 @@ Needs Go SDK v1.50 or later (the standalone Nexus client).
   fetched for every message. A message read again gets the same ID, so it is never delivered to
   two operations.
 
-**`outbound/`**
+**`outbound/` and `kafka/outbound/`**
+- `outbound/main.go` only calls `nexushost.Main(outbound.Connector{})` and exits with its error; the code is the
+  `kafka/outbound` package. `Connector` (`connector.go`) implements `connector.Connector`:
+  `Settings` is `setup.Outbound`, `New` reads `setup.Kafka` and `KAFKA_TOPICS` and opens the
+  `kafka.Writer`. Its `instance` implements `connector.Instance`: `Register` registers the
+  KafkaService Nexus service (`newService`), `Wait` is `kafka.ConnectAtStartup`, `Report` is the
+  Kafka and `KAFKA_TOPICS` sections and the behavior lines (`config.go`), `Close` closes the
+  writer. `nexushost` does the rest: loads and checks every variable (an error from `New` is one
+  more startup problem), connects to Temporal, logs the report, waits on the codec and `Wait`,
+  creates the worker on `NEXUS_TASK_QUEUE`, calls `Register`, runs, and calls `Close`.
 - One process serves the topics in `KAFKA_TOPICS` behind one endpoint. `topicWriter` holds them as
   a set; `write` refuses any other topic with `topicNotAllowed` before sending anything, which
   `handlerError` maps to `BAD_REQUEST`. Its message never lists the allowed topics.
 - `write` is a synchronous Nexus operation (`nexus.NewSyncOperation` in `service.go`), with no
-  activity or workflow. One worker on `NEXUS_TASK_QUEUE` serves the Nexus service; nothing is
-  registered as an activity. It writes with a deadline `replyMargin` (1 second) before the Nexus
+  activity or workflow. One worker on `NEXUS_TASK_QUEUE` (made by `nexushost`) serves the Nexus
+  service; nothing is registered as an activity. It writes with a deadline `replyMargin` (1 second) before the Nexus
   request's, so it can reply with the reason.
 - `topicWriter.write` (`write.go`) adds the header `dedupe-id: kafka-write-<Nexus request ID>` and
   returns the partition and offset Kafka wrote the message at.
@@ -464,10 +484,18 @@ Needs Go SDK v1.50 or later (the standalone Nexus client).
   the wrapped `*kerr.Error`); the Go error itself is never the cause, since Temporal would type each
   wrapped layer with its Go type name. The caller's server retries the `UNAVAILABLE` one until the
   caller's operation times out.
+- `kafka/outbound/kafkacaller` is the calling plugin, for callers' Go workers. `Plugin(endpoint)`
+  is `callplugin.New("KafkaService", endpoint)` (it panics on an empty endpoint); `Write(ctx,
+  kafkaapi.WriteInput, workflow.NexusOperationOptions)` reads the endpoint with
+  `callplugin.Endpoint` and calls `write` through the generated client, returning `WriteOutput`.
+  It imports neither `kafka/outbound` nor franz-go.
 
 **`setup/`**
-- `setup/settings.go` declares `Inbound` and `Outbound`, the `settings.Program` of each: every
-  variable it reads, in sections, with its check, plus the Inbound Connector's routes rule.
+- `setup/settings.go` declares `Inbound`, the Inbound Connector's `settings.Program`, and
+  `Outbound`, the Outbound Connector's `connector.Settings` (the Kafka section, `KAFKA_TOPICS`, the
+  Network section, the Kafka rules); `nexushost.Program(outbound.Connector{})` adds
+  `NEXUS_TASK_QUEUE` first and the Temporal section last. Every variable, in sections, with its
+  check, plus the Inbound Connector's routes rule.
   `setup/topics.go` is `KAFKA_TOPICS` and `CheckTopicName`. `setup/routes.go` is the routes:
   `RouteFields` (one table for parsing, docs and example), `ParseRoutes` (strict JSON, every problem
   at once, `routes[i] (topic)` labels, line and column for syntax errors), `routeRules`,
@@ -475,14 +503,22 @@ Needs Go SDK v1.50 or later (the standalone Nexus client).
   environment), `Topics`, `RoutesMarkdown` and `RoutesExample`. The
   Kafka section is `KafkaSection` (`setup/kafka.go`), shared by both; the Temporal section
   lists the variables envconfig reads, unchecked. They live in a package of their own because
-  `inbound` and `outbound` are main packages, which configui can't import, and `kafka/` has no
-  Temporal imports.
-- Each program's `configFrom(env)` calls `Load`, which reports every problem at once (rules only
-  once every variable is valid), then reads each value with `.From(vals)`; `main` passes
-  `settings.OS()`.
+  `inbound` is a main package, which configui can't import, both programs share the Kafka section,
+  and `kafka/` has no Temporal imports.
+- The Inbound Connector's `configFrom(env)` calls `Load`, which reports every problem at once (rules
+  only once every variable is valid), then reads each value with `.From(vals)`; `main` passes
+  `settings.OS()`. For the Outbound Connector, `nexushost` calls `Load` and passes the values to
+  `Connector.New`.
 
 **`nexus-connector-shared/`** (the same in every Go connector repo; see its README)
-- `startup`: each `main` is `startup.New`, `Config(err)` for its settings, `Temporal()` (client
+- `connector`: the contract between a connector and its host, `Connector` (`Command`, `Settings`,
+  `New`) and `Instance` (`Register`, `Wait`, `Report`, `Close`).
+- `nexushost`: runs a `Connector` as the Outbound Connector. `Program(conn)` is every variable it
+  reads (the "Nexus service" section with `NEXUS_TASK_QUEUE`, the connector's sections, Temporal),
+  for configui and gendocs; `Main(conn)` is the whole `main`, built on `startup`.
+- `callplugin`: the calling plugin, a worker plugin whose interceptor puts a service's endpoint in
+  each workflow's and activity's context; `Endpoint` and `ActivityEndpoint` read it back.
+- `startup`: the Inbound Connector's `main`, and `nexushost`, are `startup.New`, `Config(err)` for its settings, `Temporal()` (client
   options from `temporalclient.Options`, then the dial), `Problems()` (every problem in one error,
   exit), the startup report, then `Ready(ctx, waits...)`: the payload codec first, then
   `kafka.ConnectAtStartup`. `ErrStopped` means interrupted while waiting: stop quietly.
@@ -531,9 +567,11 @@ Needs Go SDK v1.50 or later (the standalone Nexus client).
 
 **`test/`** (test only)
 - `testenv`: kfake plus a dev server with both namespaces.
-- `nexuscaller`: `WriterWorkflow` writes one message to a topic through the Outbound Connector's
-  endpoint (`Endpoint`) and returns the `WriteOutput`; the starter's `write` command (`-topic`,
-  `-endpoint`, exactly one message) starts it.
+- `nexuscaller`: `WriterWorkflow` writes one message to a topic with the calling plugin
+  (`kafkacaller.Write`; the worker adds `kafkacaller.Plugin(Endpoint)`) and returns the
+  `WriteOutput`; `DirectWriterWorkflow` does the same with a Nexus client on `WriterInput.Endpoint`.
+  The starter's `write` command (`-topic`, `-direct`, `-endpoint` with `-direct`, exactly one
+  message) starts one.
 - `inboundreceiver`: the example receiver. `ReceiveWorkflow(ctx, kafkaapi.ReceiveInput)` logs the
   message's value, with workflow ID `kafka-message-<Nexus request ID>`.
 - `nexus-connector-shared/test/encryption`: the demo AES-GCM codec (`DEMO_ENCRYPTION_KEY`) and `codecserver`. The caller and the

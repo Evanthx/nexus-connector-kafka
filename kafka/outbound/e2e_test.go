@@ -1,4 +1,4 @@
-package main
+package outbound
 
 import (
 	"context"
@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/temporalio/nexus-connector-kafka/generated/kafkaapi"
 	"github.com/temporalio/nexus-connector-kafka/kafka"
+	"github.com/temporalio/nexus-connector-kafka/kafka/outbound/kafkacaller"
 	"github.com/temporalio/nexus-connector-kafka/nexus-connector-shared/temporalclient"
 	"github.com/temporalio/nexus-connector-kafka/nexus-connector-shared/test/codectest"
 	"github.com/temporalio/nexus-connector-kafka/test/nexuscaller"
@@ -38,14 +39,17 @@ type harness struct {
 }
 
 // newHarness starts an in-memory Kafka and a dev server, with a worker for the test caller in the
-// test namespace. It serves no endpoint yet: see serve.
+// test namespace, whose calling plugin holds Endpoint. It serves no endpoint yet: see serve.
 func newHarness(t *testing.T) harness {
 	t.Helper()
 	kafkaCfg := testenv.Kafka(t)
 	connector, test := testenv.Temporal(t)
-	caller := worker.New(test, nexuscaller.TaskQueue, worker.Options{})
+	caller := worker.New(test, nexuscaller.TaskQueue, worker.Options{
+		Plugins: []worker.Plugin{kafkacaller.Plugin(nexuscaller.Endpoint)},
+	})
 	caller.RegisterWorkflow(writeWithin)
 	caller.RegisterWorkflow(nexuscaller.WriterWorkflow)
+	caller.RegisterWorkflow(nexuscaller.DirectWriterWorkflow)
 	require.NoError(t, caller.Start())
 	t.Cleanup(caller.Stop)
 	return harness{kafkaCfg: kafkaCfg, connector: connector, test: test}
@@ -68,16 +72,24 @@ func start(t *testing.T) harness {
 func (h harness) serve(t *testing.T, endpoint, taskQueue string, cfg kafka.Config) {
 	t.Helper()
 	testenv.Endpoint(t, h.connector, endpoint, testenv.ConnectorNamespace, taskQueue)
-	writer, err := kafka.NewWriter(cfg)
+	runWorker(t, h.connector, taskQueue, cfg, testenv.Topic, testenv.OrdersTopic)
+}
+
+// runWorker runs a worker on taskQueue with c, serving an Outbound Connector for cfg that allows
+// topics, registered as nexushost registers it.
+func runWorker(t *testing.T, c client.Client, taskQueue string, cfg kafka.Config, topics ...string) {
+	t.Helper()
+	inst, err := newInstance(cfg, topics)
 	require.NoError(t, err)
-	t.Cleanup(writer.Close)
-	w := newWorker(h.connector, taskQueue, newTopicWriter(writer, []string{testenv.Topic, testenv.OrdersTopic}))
+	t.Cleanup(func() { _ = inst.Close() })
+	w := worker.New(c, taskQueue, worker.Options{})
+	inst.Register(w)
 	require.NoError(t, w.Start())
 	t.Cleanup(w.Stop)
 }
 
-// write writes each message to the customers topic through Endpoint, one write operation each,
-// and returns where each was written.
+// write writes each message to the customers topic through Endpoint, with the calling plugin, one
+// write operation each, and returns where each was written.
 func (h harness) write(t *testing.T, messages ...string) []kafkaapi.WriteOutput {
 	t.Helper()
 	return h.writeTo(t, testenv.Topic, messages...)
@@ -88,7 +100,7 @@ func (h harness) writeTo(t *testing.T, topic string, messages ...string) []kafka
 	var outs []kafkaapi.WriteOutput
 	for _, m := range messages {
 		run, err := h.test.ExecuteWorkflow(context.Background(), client.StartWorkflowOptions{TaskQueue: nexuscaller.TaskQueue},
-			nexuscaller.WriterWorkflow, nexuscaller.WriterInput{Endpoint: nexuscaller.Endpoint, Topic: topic, Message: m})
+			nexuscaller.WriterWorkflow, nexuscaller.WriterInput{Topic: topic, Message: m})
 		require.NoError(t, err)
 		var out kafkaapi.WriteOutput
 		require.NoError(t, run.Get(context.Background(), &out))
@@ -166,6 +178,19 @@ func TestEndToEnd_Write(t *testing.T) {
 		dedupe[id] = true
 	}
 	require.Len(t, dedupe, 3, "each write operation has its own dedupe-id")
+}
+
+// A caller without the calling plugin writes the same way, calling the Nexus operation on an
+// endpoint it names.
+func TestEndToEnd_DirectWrite(t *testing.T) {
+	h := start(t)
+	run, err := h.test.ExecuteWorkflow(context.Background(), client.StartWorkflowOptions{TaskQueue: nexuscaller.TaskQueue},
+		nexuscaller.DirectWriterWorkflow, nexuscaller.WriterInput{Endpoint: nexuscaller.Endpoint, Topic: testenv.OrdersTopic, Message: "direct"})
+	require.NoError(t, err)
+	var out kafkaapi.WriteOutput
+	require.NoError(t, run.Get(context.Background(), &out))
+	require.Equal(t, int64(0), out.Offset, "the first message in its partition")
+	require.Equal(t, []string{"direct"}, values(consumeTopic(t, h.kafkaCfg, testenv.OrdersTopic, 1)))
 }
 
 // A write Kafka refuses for good, here a topic the Outbound Connector isn't authorized to write,
@@ -269,22 +294,18 @@ func TestEndToEnd_EncryptedWrite(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(encryptedConnector.Close)
 	testenv.Endpoint(t, connector, endpoint, testenv.ConnectorNamespace, taskQueue)
-	writer, err := kafka.NewWriter(kafkaCfg)
-	require.NoError(t, err)
-	t.Cleanup(writer.Close)
-	w := newWorker(encryptedConnector, taskQueue, newTopicWriter(writer, []string{testenv.Topic}))
-	require.NoError(t, w.Start())
-	t.Cleanup(w.Stop)
+	runWorker(t, encryptedConnector, taskQueue, kafkaCfg, testenv.Topic)
 
-	// The caller, encrypting with the same key.
+	// The caller, encrypting with the same key, writing with the calling plugin: the plugin
+	// leaves the worker's codec as it is.
 	caller := codectest.WithDemoCodec(t, test, testenv.TestNamespace)
-	cw := worker.New(caller, callerQueue, worker.Options{})
+	cw := worker.New(caller, callerQueue, worker.Options{Plugins: []worker.Plugin{kafkacaller.Plugin(endpoint)}})
 	cw.RegisterWorkflow(nexuscaller.WriterWorkflow)
 	require.NoError(t, cw.Start())
 	t.Cleanup(cw.Stop)
 
 	run, err := caller.ExecuteWorkflow(context.Background(), client.StartWorkflowOptions{TaskQueue: callerQueue},
-		nexuscaller.WriterWorkflow, nexuscaller.WriterInput{Endpoint: endpoint, Topic: testenv.Topic, Message: "secret-1"})
+		nexuscaller.WriterWorkflow, nexuscaller.WriterInput{Topic: testenv.Topic, Message: "secret-1"})
 	require.NoError(t, err)
 	var out kafkaapi.WriteOutput
 	require.NoError(t, run.Get(context.Background(), &out))

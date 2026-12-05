@@ -27,14 +27,17 @@ What the tests cover:
   and deliver to a receiver in another namespace, and two routes to two endpoints.
 - `kafka/`: `writer_test.go` has a fake Kafka (`testenv.Refusing`) refuse a write, and checks which
   errors are refused for good (`kafka.ErrRejected`) and which are left to retry.
-- `outbound/write_test.go`: the tries within one attempt against a fake that refuses a set number
+- `kafka/outbound/write_test.go`: the tries within one attempt against a fake that refuses a set number
   of times: the second try is at once, the third waits until halfway, a failure left after three
   tries is final, and the topic holds the message exactly once.
-- `outbound/`: its configuration and startup report, and the `dedupe-id` header built from the
+- `kafka/outbound/`: its configuration and startup report, and the `dedupe-id` header built from the
   Nexus request ID, `KAFKA_TOPICS`, and refusing a topic not on the list. `TestHandlerError` checks every handler error's type and that its cause always has a `WriteError` detail, with no error type of the connector's own. Its end-to-end tests
-  write across namespaces through the endpoint, write two topics through one Outbound Connector,
+  write across namespaces through the endpoint with the calling plugin and with a direct Nexus call, write two topics through one Outbound Connector,
   refuse a topic not allowed as `BAD_REQUEST` with nothing written, fail a write Kafka refuses at once as a non-retryable `INTERNAL` handler error with Kafka's error code in its details, retry a
-  failing write until the caller's Nexus operation times out, and write with encryption.
+  failing write until the caller's Nexus operation times out, and write with encryption through the
+  calling plugin.
+- `kafka/outbound/kafkacaller/`: `Write` calls `write` on the endpoint its plugin holds, and says
+  to add the plugin when the worker has none.
 
 ## Demo
 
@@ -155,19 +158,24 @@ go run ./outbound
 go run ./test/nexuscaller/worker
 ```
 
-The test caller's worker polls `kafka-nexuscaller` and runs `WriterWorkflow`. Once started, it
+The test caller's worker polls `kafka-nexuscaller` and runs `WriterWorkflow` and
+`DirectWriterWorkflow`. Its calling plugin (`kafkacaller.Plugin`) holds `kafka-outbound-endpoint`
+for `WriterWorkflow`. Once started, it
 logs that it is waiting and then nothing more: this is expected. Step 8 starts a workflow.
 
 ### 8. Write to each topic (terminal 6)
 
 ```bash
 go run ./test/nexuscaller/starter write "customer Ada"
-go run ./test/nexuscaller/starter write -topic orders "first order"
+go run ./test/nexuscaller/starter write -direct -topic orders "first order"
 ```
 
-Each command writes one message: it starts a `WriterWorkflow`, waits for it, and logs `Wrote the
-message to <topic> partition N offset M through kafka-outbound-endpoint`. The receiver in terminal 2
-logs both messages, delivered by the Inbound Connector. To see a write refused, name a topic the Outbound
+Each command writes one message and logs `Wrote the message to <topic> partition N offset M through
+kafka-outbound-endpoint, with ...`. The first starts a `WriterWorkflow`, which writes with the
+calling plugin (`kafkacaller.Write`, [Calling with the plugin](calling-with-plugin.md)). The second,
+with `-direct`, starts a `DirectWriterWorkflow`, which calls the Nexus operation itself on the
+endpoint it names (`-endpoint`, default `kafka-outbound-endpoint`; [Calling through
+Nexus](calling-nexus.md)). The receiver in terminal 2 logs both messages, delivered by the Inbound Connector. To see a write refused, name a topic the Outbound
 Connector doesn't allow:
 
 ```bash

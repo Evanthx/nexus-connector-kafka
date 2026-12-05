@@ -1,16 +1,18 @@
 // Package setup lists every environment variable the Inbound Connector and the Outbound Connector
-// read, as one settings.Program each.
+// read: the Inbound Connector's as a settings.Program (Inbound), the Outbound Connector's own as
+// connector.Settings (Outbound), to which nexushost adds NEXUS_TASK_QUEUE and the Temporal section.
 //
-// The programs are main packages, which nothing can import, so their variables are declared here
-// for the programs, the setup page (configui) and the docs (configui/gendocs) to share. The Kafka
-// variables both programs read are KafkaSection, in kafka.go. The Inbound Connector's routes are
-// JSON in one variable, described field by field in routes.go. Add a new variable here, or there for
-// a Kafka one, with its help text and check, then run `make docs`.
+// The variables are declared here for the programs, the setup page (configui) and the docs
+// (configui/gendocs) to share. The Kafka variables both programs read are KafkaSection, in
+// kafka.go. The Inbound Connector's routes are JSON in one variable, described field by field in
+// routes.go. Add a new variable here, or there for a Kafka one, with its help text and check, then
+// run `make docs`.
 package setup
 
 import (
 	"time"
 
+	"github.com/temporalio/nexus-connector-kafka/nexus-connector-shared/connector"
 	"github.com/temporalio/nexus-connector-kafka/nexus-connector-shared/settings"
 )
 
@@ -30,28 +32,28 @@ var Inbound = &settings.Program{
 	Rules: append([]func(settings.Env) error{routesRule}, KafkaRules...),
 }
 
-// Outbound is the Outbound Connector's process and every environment variable it reads.
-var Outbound = &settings.Program{
-	ID:      "outbound",
-	Name:    "Outbound Connector",
-	Command: "go run ./outbound",
+// Outbound is every environment variable the Outbound Connector (package kafka/outbound) reads
+// besides the ones nexushost adds: NEXUS_TASK_QUEUE first and the Temporal section last.
+// nexushost.Program(outbound.Connector{}) is the whole program.
+var Outbound = connector.Settings{
 	Sections: []*settings.Section{
 		KafkaSection,
-		{Title: "Outbound Connector", Variables: []*settings.Variable{
-			KafkaTopics.Variable, TaskQueue.Variable,
-		}},
-		temporalSection,
+		{Title: "Outbound Connector", Variables: []*settings.Variable{KafkaTopics.Variable}},
 		networkSection,
 	},
-	Rules: KafkaRules,
+	Rules:        KafkaRules,
+	TemporalDocs: temporalDocs,
 }
 
-// temporalSection is the Temporal variables both programs show. The Temporal SDK's envconfig reads
-// them, so they have no check here.
+// temporalDocs is added to TEMPORAL_ADDRESS's help in the docs, for both programs.
+const temporalDocs = "See [Connecting to Temporal Cloud](#connecting-to-temporal-cloud)."
+
+// temporalSection is the Inbound Connector's Temporal variables; nexushost adds the Outbound
+// Connector's. The Temporal SDK's envconfig reads them, so they have no check here.
 var temporalSection = settings.Temporal{
-	NamespaceHelp: "The namespace the program runs in. The Inbound Connector needs standalone Nexus operations enabled in it; the " +
-		"Outbound Connector needs nothing extra. There is no default: the program won't start unless this or the profile file sets it.",
-	Docs: "See [Connecting to Temporal Cloud](#connecting-to-temporal-cloud).",
+	NamespaceHelp: "The namespace the Inbound Connector runs in. It needs standalone Nexus operations enabled. " +
+		"There is no default: the Inbound Connector won't start unless this or the profile file sets it.",
+	Docs: temporalDocs,
 }.Section()
 
 // networkSection is the proxy variables both programs' connection to Temporal reads. Kafka doesn't
@@ -82,13 +84,3 @@ var InboundStatusInterval = settings.Define(settings.Variable{
 		"status line for each route saying which partitions it has and when it last delivered, and again each interval " +
 		"after, so a quiet topic can be told apart from a stalled Inbound Connector. `0` to turn it off.",
 }, settings.Duration("INBOUND_STATUS_INTERVAL", 5*time.Minute))
-
-// The Outbound Connector's own variables.
-var (
-	TaskQueue = settings.Define(settings.Variable{
-		Name:     "NEXUS_TASK_QUEUE",
-		Required: "yes",
-		Help: "The task queue the Outbound Connector polls and its Nexus endpoint targets, such as `nexus-connector-kafka`. " +
-			"There is no default. Give each Outbound Connector in a namespace its own.",
-	}, settings.RequiredText("NEXUS_TASK_QUEUE", "the task queue the Outbound Connector's Nexus endpoint targets"))
-)

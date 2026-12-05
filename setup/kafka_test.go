@@ -97,9 +97,10 @@ func TestLoadKafka_TLS(t *testing.T) {
 
 // Both programs check the Kafka rules at startup, not only LoadKafka.
 func TestPrograms_HaveKafkaRules(t *testing.T) {
-	env := settings.Map{"KAFKA_BROKERS": "b:9092", "KAFKA_SASL_MECHANISM": "PLAIN", "KAFKA_TOPICS": "t", "NEXUS_TASK_QUEUE": "q",
+	env := settings.Map{"KAFKA_BROKERS": "b:9092", "KAFKA_SASL_MECHANISM": "PLAIN", "KAFKA_TOPICS": "t",
 		"INBOUND_CONFIG": `{"routes": [{"topic": "t", "endpoint": "e", "group": "g", "service": "S", "operation": "op", "deleteDeadLetters": true}]}`}
-	for _, p := range []*settings.Program{Inbound, Outbound} {
+	outbound := &settings.Program{Name: "Outbound Connector", Sections: Outbound.Sections, Rules: Outbound.Rules}
+	for _, p := range []*settings.Program{Inbound, outbound} {
 		_, err := p.Load(env)
 		require.ErrorContains(t, err, "KAFKA_SASL_MECHANISM is set but KAFKA_USERNAME isn't", p.Name)
 	}

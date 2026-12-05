@@ -6,12 +6,15 @@ import (
 	"net/http"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/temporalio/nexus-connector-kafka/kafka/outbound"
 	"github.com/temporalio/nexus-connector-kafka/nexus-connector-shared/configui"
+	"github.com/temporalio/nexus-connector-kafka/nexus-connector-shared/nexushost"
 	"github.com/temporalio/nexus-connector-kafka/nexus-connector-shared/settings"
 	ct "github.com/temporalio/nexus-connector-kafka/nexus-connector-shared/test/configuitest"
 	"github.com/temporalio/nexus-connector-kafka/setup"
@@ -71,7 +74,11 @@ func TestSettings_JSON(t *testing.T) {
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &page))
 	require.Equal(t, pageTitle, page.Title)
 	require.Len(t, page.Programs, 2)
-	for i, want := range []*settings.Program{setup.Inbound, setup.Outbound} {
+	wantTitles := [][]string{
+		{"Kafka", "Inbound Connector", "Temporal", "Network"},
+		{"Nexus service", "Kafka", "Outbound Connector", "Network", "Temporal"},
+	}
+	for i, want := range []*settings.Program{setup.Inbound, nexushost.Program(outbound.Connector{})} {
 		p := page.Programs[i]
 		require.Equal(t, want.ID, p.ID)
 		require.Equal(t, want.Command, p.Command)
@@ -90,9 +97,10 @@ func TestSettings_JSON(t *testing.T) {
 		for _, s := range p.Sections {
 			titles = append(titles, s.Title)
 		}
-		require.Equal(t, []string{"Kafka", want.Sections[1].Title, "Temporal", "Network"}, titles)
-		require.Equal(t, "gRPC", p.Sections[3].Variables[0].External)
-		require.Equal(t, []string{"https_proxy"}, p.Sections[3].Variables[0].Aliases)
+		require.Equal(t, wantTitles[i], titles)
+		network := p.Sections[slices.Index(titles, "Network")]
+		require.Equal(t, "gRPC", network.Variables[0].External)
+		require.Equal(t, []string{"https_proxy"}, network.Variables[0].Aliases)
 	}
 	// The routes' field: a text area, the example, and the link to the docs.
 	routes := page.Programs[0].Sections[1].Variables[0]
@@ -241,11 +249,11 @@ func TestTest_Temporal(t *testing.T) {
 	h := configui.NewServer(pageTitle, base, programs)
 	connected := []string{"No Temporal profile file at " + base["TEMPORAL_CONFIG_FILE"] + ": only the TEMPORAL_* variables apply.",
 		"Connected to Temporal at " + server.FrontendHostPort() + ".", `Namespace "connectors" exists.`}
-	outbound := configui.TestRequest{Program: "outbound", Values: map[string]string{
+	outboundReq := configui.TestRequest{Program: "outbound", Values: map[string]string{
 		"NEXUS_TASK_QUEUE": "kafka-orders", "TEMPORAL_ADDRESS": server.FrontendHostPort(), "TEMPORAL_NAMESPACE": "connectors",
 		"TEMPORAL_CONFIG_FILE": base["TEMPORAL_CONFIG_FILE"], // as the page sends every variable it shows
 	}}
-	_, resp := ct.PostTest(t, h, outbound)
+	_, resp := ct.PostTest(t, h, outboundReq)
 	temporal := ct.CheckTitled(t, resp, "Temporal")
 	require.Equal(t, connected, temporal.Passed)
 	require.Len(t, temporal.Problems, 1)
@@ -253,7 +261,7 @@ func TestTest_Temporal(t *testing.T) {
 	require.Contains(t, temporal.Problems[0], "temporal operator nexus endpoint create --name kafka-endpoint --target-namespace connectors "+
 		"--target-task-queue kafka-orders --description-file ./endpoint-description.md")
 	createEndpoint("orders-endpoint", "kafka-orders")
-	_, resp = ct.PostTest(t, h, outbound)
+	_, resp = ct.PostTest(t, h, outboundReq)
 	temporal = ct.CheckTitled(t, resp, "Temporal")
 	require.Empty(t, temporal.Problems)
 	require.Contains(t, temporal.Passed, `Nexus endpoint "orders-endpoint" targets namespace "connectors" and task queue "kafka-orders".`)
@@ -279,8 +287,8 @@ func TestTest_Temporal(t *testing.T) {
 	require.NotContains(t, strings.Join(routes.Problems, "\n"), `"receiver-endpoint"`)
 	require.Contains(t, strings.Join(routes.Problems, "\n"), `Nexus endpoint "other-endpoint" (topic "b") doesn't exist.`)
 
-	outbound.Values["TEMPORAL_NAMESPACE"] = "missing"
-	_, resp = ct.PostTest(t, h, outbound)
+	outboundReq.Values["TEMPORAL_NAMESPACE"] = "missing"
+	_, resp = ct.PostTest(t, h, outboundReq)
 	require.Contains(t, ct.CheckTitled(t, resp, "Temporal").Problems[0], `Namespace "missing" doesn't exist.`)
 }
 

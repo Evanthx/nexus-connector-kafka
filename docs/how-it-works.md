@@ -8,13 +8,14 @@ The Kafka connector ships as two programs: the Inbound Connector and the Outboun
 |---|---|
 | `kafka/` | Kafka code both programs share: connecting, reading one message at a time, writing, dead letters. No Temporal code. |
 | `inbound/` | Method 1: the Inbound Connector, which streams each message into Temporal. |
-| `outbound/` | Method 2: the Outbound Connector, which serves `write` as a Nexus operation. |
-| `setup/` | Every environment variable each program reads (`setup.Inbound`, `setup.Outbound`), with its help, default and check; `kafka.go` has the Kafka variables both programs read, `topics.go` the Outbound Connector's `KAFKA_TOPICS`, and `routes.go` the Inbound Connector's routes (JSON), field by field. The programs load their configuration through it. |
-| `configui/` | The setup page (`make configui`): `connector.go` lists the two programs and their Kafka checks; the page itself is in `nexus-connector-shared/configui`. It shows `setup.Inbound` and `setup.Outbound`, tests values without changing any environment, and lists the `export` lines; see [Setup](setup.md#work-out-your-settings-in-a-browser). Not part of either program. `configui/gendocs` writes `docs/setup.md`'s tables (`make docs`). |
+| `kafka/outbound/` | Method 2: the Outbound Connector, which serves `write` as a Nexus operation, as a `connector.Connector` that `nexushost` runs. `kafka/outbound/kafkacaller` is its calling plugin, for callers' Go workers ([Calling with the plugin](calling-with-plugin.md)). |
+| `outbound/` | The Outbound Connector's command: `main` only calls `nexushost.Main(outbound.Connector{})`. |
+| `setup/` | Every environment variable each program reads (`setup.Inbound`; `setup.Outbound`, the Outbound Connector's own, to which `nexushost` adds `NEXUS_TASK_QUEUE` and the Temporal section), with its help, default and check; `kafka.go` has the Kafka variables both programs read, `topics.go` the Outbound Connector's `KAFKA_TOPICS`, and `routes.go` the Inbound Connector's routes (JSON), field by field. The programs load their configuration through it. |
+| `configui/` | The setup page (`make configui`): `connector.go` lists the two programs and their Kafka checks; the page itself is in `nexus-connector-shared/configui`. It shows `setup.Inbound` and `nexushost.Program(outbound.Connector{})`, tests values without changing any environment, and lists the `export` lines; see [Setup](setup.md#work-out-your-settings-in-a-browser). Not part of either program. `configui/gendocs` writes `docs/setup.md`'s tables (`make docs`). |
 | `generated/kafkaapi/` | Go types for the contract, generated from `kafka.nexusrpc.yaml`. |
 | `version/` | `Version`, the release version; the release workflows tag a release `v<Version>` (see [Releasing](../RELEASING.md)). |
 | `test/` | Testing only: a receiver for the Inbound Connector, a caller for the Outbound Connector, shared end-to-end test setup, and a local Kafka. |
-| `nexus-connector-shared/` | Code every Go connector shares, the same in every Go connector repo; see its [README](../nexus-connector-shared/README.md). `settings` (declaring and reading environment variables; the only code that reads the environment), `temporalclient` (the Temporal client options), `codec` ([encryption](encryption.md)), `startup` (how each program starts), `report` (the startup report), `deadline` (a call's time limit, for Outbound Connectors whose calls run as standalone activities; this repo's doesn't use it), `nexussend` (how the Inbound Connector sends each message, one operation per message: starting the operation and retrying), `configui` (the setup page), and test helpers with the demo codec (`test/encryption`). |
+| `nexus-connector-shared/` | Code every Go connector shares, the same in every Go connector repo; see its [README](../nexus-connector-shared/README.md). `settings` (declaring and reading environment variables; the only code that reads the environment), `temporalclient` (the Temporal client options), `codec` ([encryption](encryption.md)), `startup` (how each program starts), `connector` (the contract between a connector and its host), `nexushost` (runs a connector as a Nexus service: the task queue, Temporal, startup, the worker, shutdown), `callplugin` (the calling plugin `kafkacaller` wraps), `report` (the startup report), `deadline` (a call's time limit, for Outbound Connectors whose calls run as standalone activities; this repo's doesn't use it), `nexussend` (how the Inbound Connector sends each message, one operation per message: starting the operation and retrying), `configui` (the setup page), and test helpers with the demo codec (`test/encryption`). |
 
 At the top level, `kafka.nexusrpc.yaml` is the contract and `endpoint-description.md` is the
 description for the Outbound Connector's Nexus endpoint.
@@ -147,15 +148,19 @@ deleted later makes its writes fail as retryable, like any other outage, until t
 
 **One task queue.** The endpoint targets `NEXUS_TASK_QUEUE`, such as `nexus-connector-kafka`. It
 has no default, so a missing setting can't silently share another Outbound Connector's queue.
-One worker on it serves the Nexus service. There is no activity or workflow behind it.
+One worker on it serves the Nexus service. There is no activity or workflow behind it. `nexushost`
+owns the task queue, the Temporal connection, startup and the worker; the `kafka/outbound` package
+supplies the Kafka settings, waiting for Kafka (`kafka.ConnectAtStartup`), the Nexus service it
+registers, and closing the writer.
 
 **`write(topic, message)`** writes one message to the topic, waits for Kafka to acknowledge it, and
 returns its `partition` and `offset`. The message gets a `dedupe-id` header,
 `kafka-write-<Nexus request ID>`. The caller's Temporal
 server stores the request ID with the operation, so the header is the same on every attempt, and
 consumers can drop the copies a retried write leaves.
-[`test/nexuscaller/workflows.go`](../test/nexuscaller/workflows.go) (`WriterWorkflow`) shows a
-call.
+[`test/nexuscaller/workflows.go`](../test/nexuscaller/workflows.go) shows a call with the calling
+plugin (`WriterWorkflow`, [Calling with the plugin](calling-with-plugin.md)) and one through Nexus
+directly (`DirectWriterWorkflow`, [Calling through Nexus](calling-nexus.md)).
 
 **Each attempt runs within one Nexus request.** `write` is a synchronous Nexus operation: it writes
 and replies within the request. The caller's Temporal server gives the request a deadline (10

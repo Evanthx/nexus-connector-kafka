@@ -1,11 +1,13 @@
-// Command worker runs the test caller's workflow, WriterWorkflow. For testing only.
+// Command worker runs the test caller's workflows, WriterWorkflow and DirectWriterWorkflow. For
+// testing only.
 //
 // The starter only starts workflows; this worker runs them. It polls TaskQueue in the kafka-test
 // namespace. If the worker stops, a workflow doesn't: it carries on from its history when a worker
 // polls again.
 //
-// It needs no Kafka settings. Its workflows reach Kafka only through the Nexus endpoint
-// (Endpoint), which routes to the Outbound Connector in another namespace.
+// It needs no Kafka settings. Its workflows reach Kafka only through a Nexus endpoint, which routes
+// to the Outbound Connector in another namespace. Its calling plugin, kafkacaller.Plugin, holds
+// Endpoint for WriterWorkflow; DirectWriterWorkflow names its endpoint itself.
 package main
 
 import (
@@ -13,6 +15,7 @@ import (
 	"log/slog"
 	"os"
 
+	"github.com/temporalio/nexus-connector-kafka/kafka/outbound/kafkacaller"
 	"github.com/temporalio/nexus-connector-kafka/test/nexuscaller"
 	"go.temporal.io/sdk/client"
 	sdklog "go.temporal.io/sdk/log"
@@ -31,10 +34,13 @@ func main() {
 	}
 	defer c.Close()
 
-	// Default worker options: the SDK's limits on concurrent workflow and activity tasks are
-	// plenty for a test caller.
-	w := worker.New(c, nexuscaller.TaskQueue, worker.Options{})
+	// The calling plugin gives WriterWorkflow the endpoint. Otherwise default worker options: the
+	// SDK's limits on concurrent workflow and activity tasks are plenty for a test caller.
+	w := worker.New(c, nexuscaller.TaskQueue, worker.Options{
+		Plugins: []worker.Plugin{kafkacaller.Plugin(nexuscaller.Endpoint)},
+	})
 	w.RegisterWorkflow(nexuscaller.WriterWorkflow)
+	w.RegisterWorkflow(nexuscaller.DirectWriterWorkflow)
 	log.Printf("Starting worker on namespace %q, task queue %q", opts.Namespace, nexuscaller.TaskQueue)
 	log.Print("Waiting for workflows to run. Nothing more is logged until one starts: start one with " +
 		"`go run ./test/nexuscaller/starter write`")

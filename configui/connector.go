@@ -2,7 +2,7 @@ package main
 
 // This file is what the setup page knows about this repo's programs, the Inbound Connector and the
 // Outbound Connector, and the checks particular to them. The variables themselves come from
-// setup.Inbound and setup.Outbound. The rest of the page is the configui package in nexus-connector-shared.
+// setup.Inbound and nexushost.Program(outbound.Connector{}). The rest of the page is the configui package in nexus-connector-shared.
 
 import (
 	"context"
@@ -15,7 +15,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/temporalio/nexus-connector-kafka/kafka"
+	"github.com/temporalio/nexus-connector-kafka/kafka/outbound"
 	"github.com/temporalio/nexus-connector-kafka/nexus-connector-shared/configui"
+	"github.com/temporalio/nexus-connector-kafka/nexus-connector-shared/nexushost"
 	"github.com/temporalio/nexus-connector-kafka/nexus-connector-shared/settings"
 	"github.com/temporalio/nexus-connector-kafka/nexus-connector-shared/temporalclient"
 	"github.com/temporalio/nexus-connector-kafka/setup"
@@ -37,10 +39,10 @@ var programs = []configui.Program{
 		},
 	},
 	{
-		Settings:      setup.Outbound,
+		Settings:      nexushost.Program(outbound.Connector{}),
 		ClientOptions: temporalclient.Options,
 		TaskQueue: func(env settings.Env) string {
-			q, _ := setup.TaskQueue.Get(env) // any value is valid
+			q, _ := nexushost.TaskQueue.Get(env) // any value is valid
 			return q
 		},
 		EndpointName:            "kafka-endpoint",
