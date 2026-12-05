@@ -5,8 +5,8 @@ import (
 	"time"
 )
 
-// This file is the status line each route logs while nothing is delivered, so a stream that
-// stopped moving says why. The route's logger names its topic.
+// This file is the status line each consumer logs while nothing is delivered, so a stream that
+// stopped moving says why. The consumer's logger names its topic.
 
 // reportStatus logs a status line every statusInterval in which nothing was delivered, until ctx
 // ends. With partitions, a quiet topic looks like this; with none, the group gave this Inbound

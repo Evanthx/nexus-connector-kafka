@@ -1,7 +1,7 @@
 // Command gendocs writes the tables of environment variables in docs/setup.md, between the
 // settings.StartMarker and settings.EndMarker lines, from the programs' settings lists, and the
-// table of the Inbound Connector's route fields, between RoutesStart and RoutesEnd, from
-// setup.RouteFields. Run it
+// table of the Inbound Connector's consumer fields, between ConsumersStart and ConsumersEnd, from
+// setup.ConsumerFields. Run it
 // from the repository root, through `make docs`, after changing a variable; a test fails while
 // docs/setup.md is out of date.
 package main
@@ -19,10 +19,10 @@ import (
 	"github.com/temporalio/nexus-connector-kafka/setup"
 )
 
-// The route fields' table goes between these lines.
+// The consumer fields' table goes between these lines.
 const (
-	RoutesStart = "<!-- routes:start -->"
-	RoutesEnd   = "<!-- routes:end -->"
+	ConsumersStart = "<!-- consumers:start -->"
+	ConsumersEnd   = "<!-- consumers:end -->"
 )
 
 // programs are the programs whose variables the docs list, in order.
@@ -39,7 +39,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("%s: %v", *path, err)
 	}
-	updated, err = replaceRoutes(updated)
+	updated, err = replaceConsumers(updated)
 	if err != nil {
 		log.Fatalf("%s: %v", *path, err)
 	}
@@ -48,16 +48,16 @@ func main() {
 	}
 }
 
-// replaceRoutes returns doc with the route fields' table, between RoutesStart and RoutesEnd,
+// replaceConsumers returns doc with the consumer fields' table, between ConsumersStart and ConsumersEnd,
 // regenerated.
-func replaceRoutes(doc string) (string, error) {
-	before, rest, ok := strings.Cut(doc, RoutesStart+"\n")
+func replaceConsumers(doc string) (string, error) {
+	before, rest, ok := strings.Cut(doc, ConsumersStart+"\n")
 	if !ok {
-		return "", errors.New("no " + RoutesStart + " line")
+		return "", errors.New("no " + ConsumersStart + " line")
 	}
-	_, after, ok := strings.Cut(rest, RoutesEnd)
+	_, after, ok := strings.Cut(rest, ConsumersEnd)
 	if !ok {
-		return "", errors.New("no " + RoutesEnd + " after " + RoutesStart)
+		return "", errors.New("no " + ConsumersEnd + " after " + ConsumersStart)
 	}
-	return before + RoutesStart + "\n" + setup.RoutesMarkdown() + RoutesEnd + after, nil
+	return before + ConsumersStart + "\n" + setup.ConsumersMarkdown() + ConsumersEnd + after, nil
 }

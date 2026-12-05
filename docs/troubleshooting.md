@@ -6,7 +6,7 @@ Both programs log a configuration report at startup: every setting, defaults mar
 shown only as set or not set, and what the program will do. Read it back to confirm the setup.
 
 Then the program waits for Kafka and every topic it uses: the Outbound Connector's `KAFKA_TOPICS`,
-and every route's topic and dead-letter topic for the Inbound Connector. Nothing starts until Kafka
+and every consumer's topic and dead-letter topic for the Inbound Connector. Nothing starts until Kafka
 has them all. It logs a warning every 5 seconds, naming the topics it can't see yet:
 
 ```
@@ -24,10 +24,10 @@ Common reasons:
 | `i/o timeout` with TLS on | The broker's port doesn't use TLS. | Unset `KAFKA_TLS`, or use the broker's TLS port. |
 | `certificate is not trusted` or `certificate signed by unknown authority` | The brokers' certificate isn't from a CA the program trusts. | Set `KAFKA_TLS_SERVER_CA_CERT_PATH` to the CA's certificate. |
 | `certificate required` or `bad certificate` | Kafka needs a client certificate (mTLS), or refused the one given. | Set or check `KAFKA_TLS_CLIENT_CERT_PATH` and `KAFKA_TLS_CLIENT_KEY_PATH`. |
-| `UNKNOWN_TOPIC_OR_PARTITION` | A topic named in `topics=` doesn't exist. | Create it, or check `KAFKA_TOPICS` or the routes. |
+| `UNKNOWN_TOPIC_OR_PARTITION` | A topic named in `topics=` doesn't exist. | Create it, or check `KAFKA_TOPICS` or the consumers. |
 
 A topic Kafka marks internal (such as `__consumer_offsets`) stops the program at once, with
-`is a topic Kafka keeps for itself (internal)`: remove it from `KAFKA_TOPICS` or the routes. Topics
+`is a topic Kafka keeps for itself (internal)`: remove it from `KAFKA_TOPICS` or the consumers. Topics
 whose names merely start with `_` are fine.
 
 Once Kafka has every topic, it logs `Connected to Kafka brokers=... topics=... cluster=...`.
@@ -48,8 +48,8 @@ To find these problems before starting either program, use the
 [setup page](setup.md#work-out-your-settings-in-a-browser) (`make configui`): its **Test** makes
 the same checks, and connects to Kafka and reads each topic's last message.
 
-The Inbound Connector's routes are checked the same way, every problem at once, each naming its
-route, such as `routes[1] (customers): set endpoint: the Nexus endpoint to deliver to`. Invalid JSON
+The Inbound Connector's consumers are checked the same way, every problem at once, each naming its
+consumer, such as `consumers[1] (customers): set endpoint: the Nexus endpoint to deliver to`. Invalid JSON
 names the line and column.
 
 ## After startup: reading the log
@@ -65,9 +65,9 @@ that stops moving says why:
   show each rebalance. `This Inbound Connector lost partitions` (WARN) means its group session
   ended, such as when Kafka was unreachable; it rejoins by itself, and the next `gave ...
   partitions` line shows it has.
-- Each route's lines from the Inbound Connector carry `topic=`, so one route can be told from
+- Each consumer's lines from the Inbound Connector carry `topic=`, so one consumer can be told from
   another.
-- `Waiting for messages` (INFO), for each route, every `INBOUND_STATUS_INTERVAL` (5 minutes by default) with
+- `Waiting for messages` (INFO), for each consumer, every `INBOUND_STATUS_INTERVAL` (5 minutes by default) with
   nothing delivered, lists the partitions it has and when it last delivered. Partitions and no
   errors means the topic is quiet. `no partitions` means the group gave it none: other Inbound
   Connectors in the group have them all, or the group hasn't finished joining; look for the group's
@@ -115,7 +115,7 @@ consumer group gets every message, so separate groups can read the same topic in
 
 **Kafka forgets an idle group's offsets** after `offsets.retention.minutes` (7 days by default)
 since the group's last commit. A consumer group whose Inbound Connectors all stop for longer starts
-again where the route's `startFrom` says.
+again where the consumer's `startFrom` says.
 
 ## When an Inbound Connector operation fails
 
@@ -156,29 +156,29 @@ Only two kinds of message go to the dead-letter topic: one whose value isn't val
 operation's input is a string, so it is never sent; the dead letter's `dead-letter-reason` header
 says "not valid UTF-8"), and one too large for an operation's input. Every other error
 (Temporal unreachable, endpoint missing, standalone Nexus operations not enabled) is retried
-forever. The route waits rather than drain working messages into dead letters; the other routes
-carry on. Read the Inbound Connector's log, for the route's `topic=`, to diagnose a stalled stream.
+forever. The consumer waits rather than drain working messages into dead letters; the other consumers
+carry on. Read the Inbound Connector's log, for the consumer's `topic=`, to diagnose a stalled stream.
 
 A dead letter Kafka refuses for good, such as one over the dead-letter topic's `max.message.bytes`
-(`MESSAGE_TOO_LARGE`), stalls its route too: the message is never dropped. The log says `Kafka refused
+(`MESSAGE_TOO_LARGE`), stalls its consumer too: the message is never dropped. The log says `Kafka refused
 the dead letter for good`. Raise the dead-letter topic's `max.message.bytes` to at least the streamed
-topic's, then restart the Inbound Connector, or set the route's `deleteDeadLetters`. The Inbound
+topic's, then restart the Inbound Connector, or set the consumer's `deleteDeadLetters`. The Inbound
 Connector reads each dead-letter topic's `max.message.bytes` at startup and allows records that
 large.
 
-An error a route can't recover from, such as its Kafka client closing, stops every route: each
+An error a consumer can't recover from, such as its Kafka client closing, stops every consumer: each
 leaves its consumer group, and the process exits with the error, for your process manager to
 restart.
 
 ## The Inbound Connector falls behind the topic
 
-A route reads one message at a time and starts roughly one operation per round
+A consumer reads one message at a time and starts roughly one operation per round
 trip to Temporal, per process. A topic busier than that falls behind: run more Inbound Connectors
-with the same routes, up to one per partition.
+with the same consumers, up to one per partition.
 
 ## Known limitations
 
-- **No wildcards.** `KAFKA_TOPICS` and the routes name exact topics.
+- **No wildcards.** `KAFKA_TOPICS` and the consumers name exact topics.
 - **Changing topics takes a restart**, for both programs.
 - **No AWS IAM, OAuth, or Kerberos login yet.** TLS, a username and password (SCRAM-SHA-256,
   SCRAM-SHA-512, PLAIN), and client certificates (mTLS) are supported. See [Connecting to

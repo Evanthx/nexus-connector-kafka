@@ -23,7 +23,7 @@ type deadLetterWriter interface {
 	Write(ctx context.Context, rec *kgo.Record) error
 }
 
-// reader reads one route's topic as a member of a consumer group and starts one Nexus operation for
+// reader reads one consumer's topic as a member of a consumer group and starts one Nexus operation for
 // each message, one message at a time. It commits a message only after it has an operation (or is
 // in the dead-letter topic), so a crash means messages are delivered again, never lost.
 type reader struct {
@@ -160,9 +160,9 @@ func (r *reader) deadLetter(ctx context.Context, rec kafka.Record, reason error)
 			return nil
 		}
 		if errors.Is(err, kafka.ErrRejected) {
-			// Retrying won't change it, but the message must not be dropped: the route waits here,
+			// Retrying won't change it, but the message must not be dropped: the consumer waits here,
 			// uncommitted, until the topic is fixed and the Inbound Connector restarted.
-			r.logger.Error("Kafka refused the dead letter for good, so this route can't go on: fix the dead-letter topic "+
+			r.logger.Error("Kafka refused the dead letter for good, so this consumer can't go on: fix the dead-letter topic "+
 				"(for MESSAGE_TOO_LARGE, raise its max.message.bytes to at least the topic's), then restart, or set deleteDeadLetters; retrying",
 				"attempt", attempt, "deadLetterTopic", r.deadLetterTopic, "partition", rec.Partition, "offset", rec.Offset, "error", err)
 		} else {

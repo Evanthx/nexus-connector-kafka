@@ -16,12 +16,12 @@ import (
 	"github.com/temporalio/nexus-connector-kafka/nexus-connector-shared/settings"
 )
 
-// This file is the Inbound Connector's routes: the topics it streams, each with its endpoint and
-// settings, as JSON in INBOUND_CONFIG or the file INBOUND_CONFIG_FILE names. RouteFields is the one
+// This file is the Inbound Connector's consumers: the topics it streams, each with its endpoint and
+// settings, as JSON in INBOUND_CONFIG or the file INBOUND_CONFIG_FILE names. ConsumerFields is the one
 // list of fields: parsing, the docs table and the example all come from it.
 
-// Route is one topic the Inbound Connector streams, with every setting resolved.
-type Route struct {
+// Consumer is one topic the Inbound Connector streams, with every setting resolved.
+type Consumer struct {
 	Topic             string
 	Endpoint          string
 	Group             string // the consumer group
@@ -31,80 +31,80 @@ type Route struct {
 	DeadLetterTopic   string // "" when DeleteDeadLetters
 	DeleteDeadLetters bool
 	OperationTimeout  time.Duration
-	// Origin says where each field's value came from: FromRoute or FromDefaults. A field not in it
+	// Origin says where each field's value came from: FromConsumer or FromDefaults. A field not in it
 	// has its built-in default.
 	Origin map[string]Origin
 }
 
-// Origin is where a route's setting came from.
+// Origin is where a consumer's setting came from.
 type Origin string
 
-// Where a route's setting can come from besides the built-in default.
+// Where a consumer's setting can come from besides the built-in default.
 const (
-	FromRoute    Origin = "route"
+	FromConsumer Origin = "consumer"
 	FromDefaults Origin = "defaults"
 )
 
-// RouteField is one field of a route, in the JSON.
-type RouteField struct {
+// ConsumerField is one field of a consumer, in the JSON.
+type ConsumerField struct {
 	Name    string
 	Help    string // Markdown, for the docs and the setup page
-	Default string // for people: what applies when neither the route nor defaults sets it
-	// RouteOnly fields are set on each route, never in defaults: topic, endpoint and group.
-	// Required fields have no built-in default: the route or defaults must set them.
-	RouteOnly bool
+	Default string // for people: what applies when neither the consumer nor defaults sets it
+	// ConsumerOnly fields are set on each consumer, never in defaults: topic, endpoint and group.
+	// Required fields have no built-in default: the consumer or defaults must set them.
+	ConsumerOnly bool
 	// set parses raw, the field's JSON value, into r. An empty string means unset: the built-in
 	// default.
-	set func(r *Route, raw json.RawMessage) error
+	set func(r *Consumer, raw json.RawMessage) error
 }
 
-// builtIn is a route with every built-in default. Topic, endpoint, group, service and operation
+// builtIn is a consumer with every built-in default. Topic, endpoint, group, service and operation
 // have none: they say where messages come from and go, so they are never guessed.
-func builtIn() Route {
-	return Route{
+func builtIn() Consumer {
+	return Consumer{
 		StartFrom:        kafka.StartFromOldest,
 		OperationTimeout: 24 * time.Hour,
 	}
 }
 
-// RouteFields are every field of a route, in the order the docs and the example show them.
-var RouteFields = []RouteField{
+// ConsumerFields are every field of a consumer, in the order the docs and the example show them.
+var ConsumerFields = []ConsumerField{
 	{
-		Name: "topic", RouteOnly: true, Default: "required",
-		Help: "The topic to stream. Each topic is in one route only.",
-		set:  text(func(r *Route, v string) { r.Topic = v }),
+		Name: "topic", ConsumerOnly: true, Default: "required",
+		Help: "The topic to stream. Each topic is in one consumer only.",
+		set:  text(func(r *Consumer, v string) { r.Topic = v }),
 	},
 	{
-		Name: "endpoint", RouteOnly: true, Default: "required",
-		Help: "The Nexus endpoint the route delivers messages to, one operation per message. It routes to the receiver you implement, " +
+		Name: "endpoint", ConsumerOnly: true, Default: "required",
+		Help: "The Nexus endpoint the consumer delivers messages to, one operation per message. It routes to the receiver you implement, " +
 			"`KafkaMessageReceiver.receive`, whose input is `{\"value\": ...}`, the message's value as a string and nothing else.",
-		set: text(func(r *Route, v string) { r.Endpoint = v }),
+		set: text(func(r *Consumer, v string) { r.Endpoint = v }),
 	},
 	{
-		Name: "group", RouteOnly: true, Default: "required",
-		Help: "The consumer group the route joins, used as is. Inbound Connectors with the same group share the topic's " +
+		Name: "group", ConsumerOnly: true, Default: "required",
+		Help: "The consumer group the consumer joins, used as is. Inbound Connectors with the same group share the topic's " +
 			"partitions. Don't share it with any other consumer, or with an Inbound Connector in another environment; " +
-			"no two routes may use the same group.",
-		set: text(func(r *Route, v string) { r.Group = v }),
+			"no two consumers may use the same group.",
+		set: text(func(r *Consumer, v string) { r.Group = v }),
 	},
 	{
 		Name: "service", Default: "required",
 		Help: "The Nexus service the receiver serves, such as `" + kafkaapi.KafkaMessageReceiver.ServiceName + "`, the contract's name. " +
-			"Set it on the route or in `defaults`.",
-		set: text(func(r *Route, v string) { r.Service = v }),
+			"Set it on the consumer or in `defaults`.",
+		set: text(func(r *Consumer, v string) { r.Service = v }),
 	},
 	{
 		Name: "operation", Default: "required",
 		Help: "The operation started for each message, such as `" + kafkaapi.KafkaMessageReceiver.Receive.Name() + "`, the contract's name. Its input is `{\"value\": ...}`, the message's value as a string; " +
-			"its output is ignored. Set it on the route or in `defaults`.",
-		set: text(func(r *Route, v string) { r.Operation = v }),
+			"its output is ignored. Set it on the consumer or in `defaults`.",
+		set: text(func(r *Consumer, v string) { r.Operation = v }),
 	},
 	{
 		Name: "startFrom", Default: "`oldest`",
 		Help: "Where a consumer group with no committed offset starts reading a partition: `oldest`, every message " +
 			"still in the topic, or `newest`, only messages written from then on. See " +
 			"[How it works](how-it-works.md#where-reading-starts).",
-		set: func(r *Route, raw json.RawMessage) error {
+		set: func(r *Consumer, raw json.RawMessage) error {
 			v, err := str(raw)
 			if err != nil {
 				return err
@@ -122,14 +122,14 @@ var RouteFields = []RouteField{
 	},
 	{
 		Name: "deadLetterTopic", Default: "none",
-		Help: "An existing topic, not one any route streams, for messages that can't be delivered: a value that isn't valid UTF-8, or one too large for an operation's input. Set this or " +
-			"`deleteDeadLetters`, not both. On a route, either one replaces the other from `defaults`.",
-		set: text(func(r *Route, v string) { r.DeadLetterTopic = v }),
+		Help: "An existing topic, not one any consumer streams, for messages that can't be delivered: a value that isn't valid UTF-8, or one too large for an operation's input. Set this or " +
+			"`deleteDeadLetters`, not both. On a consumer, either one replaces the other from `defaults`.",
+		set: text(func(r *Consumer, v string) { r.DeadLetterTopic = v }),
 	},
 	{
 		Name: "deleteDeadLetters", Default: "`false`",
 		Help: "`true` to log and skip messages that can't be delivered (a value that isn't valid UTF-8, or too large), instead of writing them to `deadLetterTopic`.",
-		set: func(r *Route, raw json.RawMessage) error {
+		set: func(r *Consumer, raw json.RawMessage) error {
 			var b bool
 			if err := json.Unmarshal(raw, &b); err != nil {
 				return errors.New("must be true or false")
@@ -141,7 +141,7 @@ var RouteFields = []RouteField{
 	{
 		Name: "operationTimeout", Default: "`\"24h\"`",
 		Help: "How long each operation may take, such as `\"30m\"` or `\"24h\"`. More than 0.",
-		set:  duration(func(r *Route, d time.Duration) { r.OperationTimeout = d }, 24*time.Hour),
+		set:  duration(func(r *Consumer, d time.Duration) { r.OperationTimeout = d }, 24*time.Hour),
 	},
 }
 
@@ -153,8 +153,8 @@ func str(raw json.RawMessage) (string, error) {
 	return v, nil
 }
 
-func text(set func(r *Route, v string)) func(*Route, json.RawMessage) error {
-	return func(r *Route, raw json.RawMessage) error {
+func text(set func(r *Consumer, v string)) func(*Consumer, json.RawMessage) error {
+	return func(r *Consumer, raw json.RawMessage) error {
 		v, err := str(raw)
 		if err != nil {
 			return err
@@ -164,8 +164,8 @@ func text(set func(r *Route, v string)) func(*Route, json.RawMessage) error {
 	}
 }
 
-func duration(set func(r *Route, d time.Duration), def time.Duration) func(*Route, json.RawMessage) error {
-	return func(r *Route, raw json.RawMessage) error {
+func duration(set func(r *Consumer, d time.Duration), def time.Duration) func(*Consumer, json.RawMessage) error {
+	return func(r *Consumer, raw json.RawMessage) error {
 		v, err := str(raw)
 		if err != nil {
 			return errors.New(`must be a duration as a string, such as "500ms" or "1h"`)
@@ -183,28 +183,32 @@ func duration(set func(r *Route, d time.Duration), def time.Duration) func(*Rout
 	}
 }
 
-func field(name string) (RouteField, bool) {
-	i := slices.IndexFunc(RouteFields, func(f RouteField) bool { return f.Name == name })
+func field(name string) (ConsumerField, bool) {
+	i := slices.IndexFunc(ConsumerFields, func(f ConsumerField) bool { return f.Name == name })
 	if i < 0 {
-		return RouteField{}, false
+		return ConsumerField{}, false
 	}
-	return RouteFields[i], true
+	return ConsumerFields[i], true
 }
 
-// ParseRoutes parses and checks the JSON routes in data, reporting every problem at once, and
-// returns every route resolved: the route's own fields, then defaults, then built-in defaults.
-func ParseRoutes(data []byte) ([]Route, error) {
+// ParseConsumers parses and checks the JSON consumers in data, reporting every problem at once, and
+// returns every consumer resolved: the consumer's own fields, then defaults, then built-in defaults.
+func ParseConsumers(data []byte) ([]Consumer, error) {
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(data, &top); err != nil {
 		return nil, jsonError(data, err)
 	}
 	if top == nil {
-		return nil, errors.New("the routes must be a JSON object with defaults and routes")
+		return nil, errors.New("the consumers must be a JSON object with defaults and consumers")
 	}
 	var errs []error
 	for _, k := range slices.Sorted(maps.Keys(top)) {
-		if k != "defaults" && k != "routes" {
-			errs = append(errs, fmt.Errorf("unknown key %q: only defaults and routes are allowed", k))
+		switch {
+		case k == "routes":
+			errs = append(errs, errors.New(`unknown key "routes": it is now "consumers"; rename it`))
+		case k != "defaults" && k != "consumers":
+			errs = append(errs, fmt.Errorf("unknown key %q: only defaults and consumers are allowed", k))
+		default: // defaults or consumers
 		}
 	}
 
@@ -215,31 +219,31 @@ func ParseRoutes(data []byte) ([]Route, error) {
 	}
 
 	var raws []json.RawMessage
-	if raw, ok := top["routes"]; ok {
+	if raw, ok := top["consumers"]; ok {
 		if err := json.Unmarshal(raw, &raws); err != nil {
-			errs = append(errs, errors.New("routes must be a JSON array of routes"))
+			errs = append(errs, errors.New("consumers must be a JSON array of consumers"))
 		}
 	}
 	if len(raws) == 0 && len(errs) == 0 {
-		errs = append(errs, errors.New("routes is empty: list at least one route, with its topic and endpoint"))
+		errs = append(errs, errors.New("consumers is empty: list at least one consumer, with its topic and endpoint"))
 	}
-	routes := make([]Route, len(raws))
+	consumers := make([]Consumer, len(raws))
 	for i, raw := range raws {
-		var routeErrs []error
-		routes[i], routeErrs = parseRoute(i, base, raw)
-		errs = append(errs, routeErrs...)
+		var consumerErrs []error
+		consumers[i], consumerErrs = parseConsumer(i, base, raw)
+		errs = append(errs, consumerErrs...)
 	}
 	if err := errors.Join(errs...); err != nil {
 		return nil, err
 	}
-	if err := routeRules(routes); err != nil {
+	if err := consumerRules(consumers); err != nil {
 		return nil, err
 	}
-	return routes, nil
+	return consumers, nil
 }
 
 // applyDefaults sets the fields in raw, the defaults section, on base.
-func applyDefaults(base *Route, raw json.RawMessage) []error {
+func applyDefaults(base *Consumer, raw json.RawMessage) []error {
 	var errs []error
 	var defaults map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &defaults); err != nil || defaults == nil {
@@ -250,8 +254,8 @@ func applyDefaults(base *Route, raw json.RawMessage) []error {
 		switch {
 		case !ok:
 			errs = append(errs, fmt.Errorf("defaults: unknown key %q", k))
-		case f.RouteOnly:
-			errs = append(errs, fmt.Errorf("defaults: unknown key %q: set it on each route", k))
+		case f.ConsumerOnly:
+			errs = append(errs, fmt.Errorf("defaults: unknown key %q: set it on each consumer", k))
 		case isEmpty(defaults[k]):
 			// "" or null is the same as leaving the field out
 		default:
@@ -265,13 +269,13 @@ func applyDefaults(base *Route, raw json.RawMessage) []error {
 	return errs
 }
 
-// parseRoute is route i, raw, over base.
-func parseRoute(i int, base Route, raw json.RawMessage) (Route, []error) {
+// parseConsumer is consumer i, raw, over base.
+func parseConsumer(i int, base Consumer, raw json.RawMessage) (Consumer, []error) {
 	r := base
 	r.Origin = maps.Clone(base.Origin)
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
-		return r, []error{fmt.Errorf("routes[%d] must be a JSON object", i)}
+		return r, []error{fmt.Errorf("consumers[%d] must be a JSON object", i)}
 	}
 	var fieldErrs []error
 	for _, k := range slices.Sorted(maps.Keys(obj)) {
@@ -287,11 +291,11 @@ func parseRoute(i int, base Route, raw json.RawMessage) (Route, []error) {
 			fieldErrs = append(fieldErrs, fmt.Errorf("%s %w", k, err))
 			continue // a field that didn't parse isn't set
 		}
-		r.Origin[k] = FromRoute
+		r.Origin[k] = FromConsumer
 	}
 	errs := make([]error, len(fieldErrs))
 	for j, err := range fieldErrs {
-		errs[j] = fmt.Errorf("%s: %w", routeLabel(i, r.Topic), err)
+		errs[j] = fmt.Errorf("%s: %w", consumerLabel(i, r.Topic), err)
 	}
 	overrideDeadLetters(&r)
 	return r, errs
@@ -303,60 +307,60 @@ func isEmpty(raw json.RawMessage) bool {
 	return v == `""` || v == "null"
 }
 
-// overrideDeadLetters lets a route choose between deadLetterTopic and deleteDeadLetters whatever
-// defaults says: the one the route sets wins over the other from defaults. Both on the route is
-// still an error (checkRoute).
-func overrideDeadLetters(r *Route) {
-	topicHere, deleteHere := r.Origin["deadLetterTopic"] == FromRoute, r.Origin["deleteDeadLetters"] == FromRoute
+// overrideDeadLetters lets a consumer choose between deadLetterTopic and deleteDeadLetters whatever
+// defaults says: the one the consumer sets wins over the other from defaults. Both on the consumer is
+// still an error (checkConsumer).
+func overrideDeadLetters(r *Consumer) {
+	topicHere, deleteHere := r.Origin["deadLetterTopic"] == FromConsumer, r.Origin["deleteDeadLetters"] == FromConsumer
 	switch {
 	case deleteHere && !topicHere && r.DeleteDeadLetters:
 		r.DeadLetterTopic = ""
 	case topicHere && !deleteHere:
 		r.DeleteDeadLetters = false
-	default: // both or neither on the route: nothing to override
+	default: // both or neither on the consumer: nothing to override
 	}
 }
 
-func routeLabel(i int, topic string) string {
+func consumerLabel(i int, topic string) string {
 	if topic == "" {
-		return fmt.Sprintf("routes[%d]", i)
+		return fmt.Sprintf("consumers[%d]", i)
 	}
-	return fmt.Sprintf("routes[%d] (%s)", i, topic)
+	return fmt.Sprintf("consumers[%d] (%s)", i, topic)
 }
 
-// routeRules checks the resolved routes, each alone and against each other.
-func routeRules(routes []Route) error {
+// consumerRules checks the resolved consumers, each alone and against each other.
+func consumerRules(consumers []Consumer) error {
 	var errs []error
-	sources := map[string]int{} // each topic's first route
-	for i, r := range routes {
+	sources := map[string]int{} // each topic's first consumer
+	for i, r := range consumers {
 		if _, dup := sources[r.Topic]; r.Topic != "" && !dup {
 			sources[r.Topic] = i
 		}
 	}
 	groups := map[string]int{}
-	for i, r := range routes {
-		problems := checkRoute(r)
+	for i, r := range consumers {
+		problems := checkConsumer(r)
 		if j, ok := sources[r.DeadLetterTopic]; ok && r.DeadLetterTopic != "" && !r.DeleteDeadLetters {
-			problems = append(problems, fmt.Sprintf("deadLetterTopic %q is the topic %s streams: dead letters must go to a topic no route reads",
-				r.DeadLetterTopic, routeLabel(j, r.DeadLetterTopic)))
+			problems = append(problems, fmt.Sprintf("deadLetterTopic %q is the topic %s streams: dead letters must go to a topic no consumer reads",
+				r.DeadLetterTopic, consumerLabel(j, r.DeadLetterTopic)))
 		}
 		if j := sources[r.Topic]; r.Topic != "" && j != i {
-			problems = append(problems, fmt.Sprintf("the topic is in %s too: each topic goes in one route", routeLabel(j, r.Topic)))
+			problems = append(problems, fmt.Sprintf("the topic is in %s too: each topic goes in one consumer", consumerLabel(j, r.Topic)))
 		}
 		if j, dup := groups[r.Group]; r.Group != "" && dup {
-			problems = append(problems, fmt.Sprintf("the consumer group %q is %s's too: each route needs its own group", r.Group, routeLabel(j, routes[j].Topic)))
+			problems = append(problems, fmt.Sprintf("the consumer group %q is %s's too: each consumer needs its own group", r.Group, consumerLabel(j, consumers[j].Topic)))
 		} else {
 			groups[r.Group] = i
 		}
 		for _, p := range problems {
-			errs = append(errs, fmt.Errorf("%s: %s", routeLabel(i, r.Topic), p))
+			errs = append(errs, fmt.Errorf("%s: %s", consumerLabel(i, r.Topic), p))
 		}
 	}
 	return errors.Join(errs...)
 }
 
-// checkRoute is what is wrong with r on its own.
-func checkRoute(r Route) []string {
+// checkConsumer is what is wrong with r on its own.
+func checkConsumer(r Consumer) []string {
 	var problems []string
 	if r.Topic == "" {
 		problems = append(problems, "set topic: the topic to stream")
@@ -364,9 +368,9 @@ func checkRoute(r Route) []string {
 		problems = append(problems, err.Error())
 	}
 	problems = append(problems, required("endpoint", r.Endpoint, "the Nexus endpoint to deliver to")...)
-	problems = append(problems, required("group", r.Group, "the consumer group the route joins")...)
-	problems = append(problems, required("service", r.Service, "the Nexus service the receiver serves, on the route or in defaults")...)
-	problems = append(problems, required("operation", r.Operation, "the operation started for each message, on the route or in defaults")...)
+	problems = append(problems, required("group", r.Group, "the Kafka consumer group it joins")...)
+	problems = append(problems, required("service", r.Service, "the Nexus service the receiver serves, on the consumer or in defaults")...)
+	problems = append(problems, required("operation", r.Operation, "the operation started for each message, on the consumer or in defaults")...)
 	switch {
 	case r.DeadLetterTopic == "" && !r.DeleteDeadLetters:
 		problems = append(problems, "set deadLetterTopic, the topic undeliverable messages go to, or deleteDeadLetters to true to delete them instead")
@@ -403,11 +407,11 @@ func jsonError(data []byte, err error) error {
 	switch {
 	case errors.As(err, &syntax):
 		line, col := position(data, syntax.Offset)
-		return fmt.Errorf("the routes aren't valid JSON: line %d, column %d: %v", line, col, syntax)
+		return fmt.Errorf("the consumers aren't valid JSON: line %d, column %d: %v", line, col, syntax)
 	case errors.As(err, &typ):
-		return errors.New("the routes must be a JSON object with defaults and routes")
+		return errors.New("the consumers must be a JSON object with defaults and consumers")
 	}
-	return fmt.Errorf("the routes aren't valid JSON: %w", err)
+	return fmt.Errorf("the consumers aren't valid JSON: %w", err)
 }
 
 // position is the line and column, from 1, of the byte before offset in data: where the decoder
@@ -420,13 +424,13 @@ func position(data []byte, offset int64) (line, col int) {
 	return line, col
 }
 
-// Topics are every topic the routes read or write: each source, then each dead-letter topic.
-func Topics(routes []Route) []string {
+// Topics are every topic the consumers read or write: each source, then each dead-letter topic.
+func Topics(consumers []Consumer) []string {
 	var out []string
-	for _, r := range routes {
+	for _, r := range consumers {
 		out = append(out, r.Topic)
 	}
-	for _, r := range routes {
+	for _, r := range consumers {
 		if r.DeadLetterTopic != "" && !slices.Contains(out, r.DeadLetterTopic) {
 			out = append(out, r.DeadLetterTopic)
 		}
@@ -434,37 +438,37 @@ func Topics(routes []Route) []string {
 	return out
 }
 
-// The variables that hold the routes. Exactly one is set.
+// The variables that hold the consumers. Exactly one is set.
 var (
 	InboundConfig = settings.Define(settings.Variable{
 		Name:      "INBOUND_CONFIG",
 		Required:  "unless INBOUND_CONFIG_FILE is set",
 		Multiline: true,
-		Example:   RoutesExample,
-		HelpURL:   RoutesHelpURL,
-		Help: "The routes, as JSON: a `defaults` section, then `routes`, one per topic, each with its `topic` and " +
+		Example:   ConsumersExample,
+		HelpURL:   ConsumersHelpURL,
+		Help: "The consumers, as JSON: a `defaults` section, then `consumers`, one per topic, each with its `topic` and " +
 			"`endpoint` and any setting that differs from `defaults`. Set this or `INBOUND_CONFIG_FILE`, not both.",
-		Docs: "See [Inbound routes](#inbound-routes).",
+		Docs: "See [Inbound consumers](#inbound-consumers).",
 	}, settings.Text)
 
 	InboundConfigFile = settings.Define(settings.Variable{
 		Name:     "INBOUND_CONFIG_FILE",
 		Required: "unless INBOUND_CONFIG is set",
-		Help:     "The path to a file holding the routes, as `INBOUND_CONFIG` would. Set this or `INBOUND_CONFIG`, not both.",
+		Help:     "The path to a file holding the consumers, as `INBOUND_CONFIG` would. Set this or `INBOUND_CONFIG`, not both.",
 	}, settings.Text)
 )
 
-// RoutesHelpURL explains the routes at length.
-const RoutesHelpURL = "https://github.com/Evanthx/nexus-connector-kafka/blob/main/docs/setup.md#inbound-routes"
+// ConsumersHelpURL explains the consumers at length.
+const ConsumersHelpURL = "https://github.com/Evanthx/nexus-connector-kafka/blob/main/docs/setup.md#inbound-consumers"
 
-// LoadRoutes reads the routes from INBOUND_CONFIG or the file INBOUND_CONFIG_FILE names, and
+// LoadConsumers reads the consumers from INBOUND_CONFIG or the file INBOUND_CONFIG_FILE names, and
 // parses them. source says where they came from, for the startup report.
-func LoadRoutes(env settings.Env) (routes []Route, source string, err error) {
+func LoadConsumers(env settings.Env) (consumers []Consumer, source string, err error) {
 	inline, path := settings.Get(env, InboundConfig.Name), settings.Get(env, InboundConfigFile.Name)
 	var data []byte
 	switch {
 	case inline == "" && path == "":
-		return nil, "", errors.New("set INBOUND_CONFIG to the routes, as JSON, or INBOUND_CONFIG_FILE to a file holding them")
+		return nil, "", errors.New("set INBOUND_CONFIG to the consumers, as JSON, or INBOUND_CONFIG_FILE to a file holding them")
 	case inline != "" && path != "":
 		return nil, "", errors.New("set INBOUND_CONFIG or INBOUND_CONFIG_FILE, not both")
 	case inline != "":
@@ -472,44 +476,44 @@ func LoadRoutes(env settings.Env) (routes []Route, source string, err error) {
 	default:
 		data, err = os.ReadFile(path)
 		if err != nil {
-			return nil, "", fmt.Errorf("INBOUND_CONFIG_FILE: read the routes: %w", err)
+			return nil, "", fmt.Errorf("INBOUND_CONFIG_FILE: read the consumers: %w", err)
 		}
 		source = "INBOUND_CONFIG_FILE (" + path + ")"
 	}
-	routes, err = ParseRoutes(data)
+	consumers, err = ParseConsumers(data)
 	if err != nil {
 		return nil, "", err
 	}
-	return routes, source, nil
+	return consumers, source, nil
 }
 
-// routesRule checks that exactly one of INBOUND_CONFIG and INBOUND_CONFIG_FILE is set, and that the
-// routes in it parse and pass every rule.
-func routesRule(env settings.Env) error {
-	_, _, err := LoadRoutes(env)
+// consumersRule checks that exactly one of INBOUND_CONFIG and INBOUND_CONFIG_FILE is set, and that the
+// consumers in it parse and pass every rule.
+func consumersRule(env settings.Env) error {
+	_, _, err := LoadConsumers(env)
 	return err
 }
 
-// RoutesMarkdown is the docs table of the route fields.
-func RoutesMarkdown() string {
+// ConsumersMarkdown is the docs table of the consumer fields.
+func ConsumersMarkdown() string {
 	var b strings.Builder
 	b.WriteString("| Field | In `defaults` | Default | Meaning |\n|---|---|---|---|\n")
-	for _, f := range RouteFields {
+	for _, f := range ConsumerFields {
 		where := "yes"
-		if f.RouteOnly {
-			where = "no: on each route"
+		if f.ConsumerOnly {
+			where = "no: on each consumer"
 		}
 		fmt.Fprintf(&b, "| `%s` | %s | %s | %s |\n", f.Name, where, f.Default, strings.ReplaceAll(f.Help, "|", `\|`))
 	}
 	return b.String()
 }
 
-// RoutesExample is a configuration with two routes: defaults lists every field that can have a
-// default, the first route only what can't (topic, endpoint and group), and the second every route
-// field but deadLetterTopic, since it deletes dead letters instead. TestRoutesExample fails if a field is
+// ConsumersExample is a configuration with two consumers: defaults lists every field that can have a
+// default, the first consumer only what can't (topic, endpoint and group), and the second every consumer
+// field but deadLetterTopic, since it deletes dead letters instead. TestConsumersExample fails if a field is
 // added without updating it, or if its defaults stop matching the built-in ones (service and
 // operation, which have none, name the contract's).
-const RoutesExample = `{
+const ConsumersExample = `{
   "defaults": {
     "service": "KafkaMessageReceiver",
     "operation": "receive",
@@ -518,7 +522,7 @@ const RoutesExample = `{
     "deleteDeadLetters": false,
     "operationTimeout": "24h"
   },
-  "routes": [
+  "consumers": [
     { "topic": "orders", "endpoint": "orders-receiver", "group": "orders-reader" },
     {
       "topic": "customers",

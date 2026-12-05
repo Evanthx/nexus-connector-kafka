@@ -2,11 +2,17 @@ package kafka
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
+
+// ErrNoneAtEnd means ReadLast connected to the topic and read it without error, but found no
+// message at the end of any partition: each ends in a transaction marker (as a transactional
+// producer's do) or an aborted transaction's records. The topic is readable.
+var ErrNoneAtEnd = errors.New("the topic is readable, but no message was found at its end (its last entries are transaction markers)")
 
 // ReadLast returns the newest message in topic: of each partition's last message, the
 // one with the latest timestamp (the higher partition on a tie). ok is false if the topic has no
@@ -14,7 +20,9 @@ import (
 // each time until a newer one is written. It is for checking settings, not for processing.
 //
 // A partition whose last offset is a transaction marker, which holds no message, has nothing to
-// return from there; ReadLast then waits until ctx ends for it and uses the other partitions.
+// return from there; ReadLast then waits until ctx's deadline for it and uses the other partitions.
+// If none had a message to return, it returns ErrNoneAtEnd: it connected and read without error,
+// so the topic is readable, as for a transactional producer's topic.
 func ReadLast(ctx context.Context, cfg Config, topic string) (rec Record, ok bool, err error) {
 	admin, err := kgo.NewClient(cfg.clientOpts()...)
 	if err != nil {
@@ -59,7 +67,10 @@ func ReadLast(ctx context.Context, cfg Config, topic string) (rec Record, ok boo
 		})
 	}
 	if len(last) == 0 {
-		return Record{}, false, fmt.Errorf("read the last message of %q: none arrived before the time limit: %w", topic, ctx.Err())
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return Record{}, false, ErrNoneAtEnd
+		}
+		return Record{}, false, fmt.Errorf("read the last message of %q: %w", topic, ctx.Err())
 	}
 
 	var newest *kgo.Record

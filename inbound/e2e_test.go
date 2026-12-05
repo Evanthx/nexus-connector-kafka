@@ -201,8 +201,8 @@ func TestEndToEnd_EncryptedDelivery(t *testing.T) {
 	codectest.RequireEncrypted(t, resp.GetInfo().GetUserMetadata().GetSummary(), "events")
 }
 
-// Two routes deliver two topics to two endpoints, each through its own consumer group.
-func TestEndToEnd_TwoRoutesTwoEndpoints(t *testing.T) {
+// Two consumers deliver two topics to two endpoints, each through its own consumer group.
+func TestEndToEnd_TwoConsumersTwoEndpoints(t *testing.T) {
 	env := startE2E(t, &receiver{})
 	const second = "kafka-receiver-endpoint-orders"
 	testenv.Endpoint(t, env.connector, second, testenv.TestNamespace, receiverTaskQueue)
@@ -213,8 +213,8 @@ func TestEndToEnd_TwoRoutesTwoEndpoints(t *testing.T) {
 	produceTo(t, env.kafkaCfg, testenv.OrdersTopic, 2, "order0")
 
 	readers := []*reader{
-		newRouteReader(t, env.kafkaCfg, testenv.Topic, "customers-group", env.starter),
-		newRouteReader(t, env.kafkaCfg, testenv.OrdersTopic, "orders-group", ordersStarter),
+		newConsumerReader(t, env.kafkaCfg, testenv.Topic, "customers-group", env.starter),
+		newConsumerReader(t, env.kafkaCfg, testenv.OrdersTopic, "orders-group", ordersStarter),
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/twmb/franz-go/pkg/kgo"
 )
 
 func readLast(t *testing.T, cfg Config) (string, int64, bool) {
@@ -49,4 +50,26 @@ func TestReadLast_UnknownTopic(t *testing.T) {
 	defer cancel()
 	_, _, err := ReadLast(ctx, cfg, "missing")
 	require.ErrorContains(t, err, "UNKNOWN_TOPIC_OR_PARTITION")
+}
+
+// A topic whose partitions end in transaction markers, as every transactional producer's do, has
+// no message at its end to return. ReadLast connected and read without error, so it reports
+// ErrNoneAtEnd, not a failure, once ctx ends.
+func TestReadLast_EndsInTransactionMarker(t *testing.T) {
+	cfg := newCluster(t)
+	producer, err := kgo.NewClient(kgo.SeedBrokers(cfg.Brokers...), kgo.TransactionalID("readlast-test"),
+		kgo.DefaultProduceTopic(testTopic), kgo.RecordPartitioner(kgo.ManualPartitioner()))
+	require.NoError(t, err)
+	defer producer.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	require.NoError(t, producer.BeginTransaction())
+	require.NoError(t, producer.ProduceSync(ctx, &kgo.Record{Partition: 0, Value: []byte("committed")}).FirstErr())
+	require.NoError(t, producer.EndTransaction(ctx, kgo.TryCommit))
+
+	readCtx, readCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer readCancel()
+	_, ok, err := ReadLast(readCtx, cfg, testTopic)
+	require.ErrorIs(t, err, ErrNoneAtEnd)
+	require.False(t, ok)
 }

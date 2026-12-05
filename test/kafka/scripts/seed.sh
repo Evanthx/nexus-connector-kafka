@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Creates the demo's topics, customers and orders (3 partitions each), and the dead-letter topic
-# both inbound routes use (test/kafka/routes.json). Writes count messages to customers and 3 to
+# both inbound consumers use (test/kafka/consumers.json). Writes count messages to customers and 3 to
 # orders.
 #
 # Usage: test/kafka/scripts/seed.sh [count]    (default 10)

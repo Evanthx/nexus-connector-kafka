@@ -13,8 +13,8 @@ tests, as CI does.
 
 What the tests cover:
 
-- `setup/`: parsing the Inbound Connector's routes (syntax errors with line and column, unknown
-  keys, wrong types), merging defaults, the required group, service and operation, every route rule, and
+- `setup/`: parsing the Inbound Connector's consumers (syntax errors with line and column, unknown
+  keys, wrong types), merging defaults, the required group, service and operation, every consumer rule, and
   `KAFKA_TOPICS`.
 - `kafka/`: reading as a group member (one message at a time in offset order, commits, releasing a
   message, a released first message surviving a handoff, noticing a waiting rebalance, where it starts), fetch
@@ -22,9 +22,9 @@ What the tests cover:
   refusing a topic Kafka marks internal.
 - `inbound/`: delivery order, commits, redelivery with the same operation ID, releasing a stuck
   message for a rebalance, operation IDs' source key and its check on every message, which refusals
-  count as undeliverable, retries, the dead-letter topic, a route that can't deliver not holding up another, and one failing route
-  stopping every route with each member leaving its group. Its end-to-end tests start a dev server
-  and deliver to a receiver in another namespace, and two routes to two endpoints.
+  count as undeliverable, retries, the dead-letter topic, a consumer that can't deliver not holding up another, and one failing consumer
+  stopping every consumer with each member leaving its group. Its end-to-end tests start a dev server
+  and deliver to a receiver in another namespace, and two consumers to two endpoints.
 - `kafka/`: `writer_test.go` has a fake Kafka (`testenv.Refusing`) refuse a write, and checks which
   errors are refused for good (`kafka.ErrRejected`) and which are left to retry.
 - `kafka/outbound/write_test.go`: the tries within one attempt against a fake that refuses a set number
@@ -78,13 +78,13 @@ returns when it is up. It also listens with TLS on `9094` and with mTLS on `9095
 mTLS](#try-tls-and-mtls). The seed script creates two topics with 3 partitions each, `customers` and
 `orders`, plus `dead-letters` for the Inbound Connector. It writes 10 messages to `customers` and 3
 to `orders`. The settings are in [`test/kafka/.env`](../test/kafka/.env), and the Inbound
-Connector's routes in [`test/kafka/routes.json`](../test/kafka/routes.json).
+Connector's consumers in [`test/kafka/consumers.json`](../test/kafka/consumers.json).
 
 ## Method 1: stream messages into Temporal
 
 ### 3. Create the endpoints and start the receiver (terminal 2)
 
-The Inbound Connector has two routes: `customers` to `kafka-receiver-endpoint`, and `orders` to
+The Inbound Connector has two consumers: `customers` to `kafka-receiver-endpoint`, and `orders` to
 `kafka-orders-receiver-endpoint`. Both endpoints lead to the same example receiver here; each
 could have its own.
 
@@ -108,8 +108,8 @@ export TEMPORAL_NAMESPACE=connectors
 go run ./inbound
 ```
 
-`.env` sets `INBOUND_CONFIG_FILE=test/kafka/routes.json`. The namespace has no default, so it is
-exported here. The startup report shows each route with
+`.env` sets `INBOUND_CONFIG_FILE=test/kafka/consumers.json`. The namespace has no default, so it is
+exported here. The startup report shows each consumer with
 its settings resolved, then the Inbound Connector delivers the 10 seeded customers and 3 seeded
 orders, one operation per message. Terminal 2 logs each message:
 

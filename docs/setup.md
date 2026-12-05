@@ -14,8 +14,8 @@ Connector. For a guided walkthrough with a local dev server and Docker Kafka, se
 ## Run the Inbound Connector
 
 The Inbound Connector streams every message from one or more Kafka topics into Temporal as it
-arrives. Each topic is a **route**: for each, it joins a consumer group and starts one standalone
-Nexus operation per message, one message at a time, through the route's Nexus endpoint.
+arrives. Each topic is a **consumer**: for each, it joins a consumer group and starts one standalone
+Nexus operation per message, one message at a time, through the consumer's Nexus endpoint.
 
 ### 1. Implement the receiver
 
@@ -26,8 +26,8 @@ nothing else (no topic, key, headers or offset), so it needs to know nothing abo
 as `""`. A message whose value isn't valid UTF-8 is never sent: it goes to the dead-letter topic.
 Its output, `ReceiveOutput`, is empty. Back it with a workflow so the work is durable.
 `test/inboundreceiver/main.go` is a working Go example to copy. One receiver can serve several
-routes, or each route can have its own; the receiver can't tell which topic a message came from,
-so give routes whose messages need different handling their own receivers.
+consumers, or each consumer can have its own; the receiver can't tell which topic a message came from,
+so give consumers whose messages need different handling their own receivers.
 
 Make the receiver idempotent. Delivery is at least once: a message read again gets the same
 operation ID, so it never starts a second operation. Base the workflow ID on the Nexus request ID,
@@ -35,9 +35,9 @@ which is the same on every attempt to start one operation, as the example does.
 
 ### 2. Create the dead-letter topics
 
-For each route, create a topic in Kafka for undeliverable messages, or plan to set
-`deleteDeadLetters` to `true`. A route needs one or the other, not both. Routes can share a
-dead-letter topic, but it can't be a topic any route streams.
+For each consumer, create a topic in Kafka for undeliverable messages, or plan to set
+`deleteDeadLetters` to `true`. A consumer needs one or the other, not both. Consumers can share a
+dead-letter topic, but it can't be a topic any consumer streams.
 
 ### 3. Create the Nexus endpoints
 
@@ -53,13 +53,13 @@ temporal operator nexus endpoint create \
 On Temporal Cloud, create it in the Cloud UI or with `tcld`, and allow the Inbound Connector's
 namespace to call it.
 
-### 4. Write the routes, set environment variables and run
+### 4. Write the consumers, set environment variables and run
 
-The routes are JSON, in `INBOUND_CONFIG` or in a file named by `INBOUND_CONFIG_FILE`. See
-[Inbound routes](#inbound-routes). The smallest has one route:
+The consumers are JSON, in `INBOUND_CONFIG` or in a file named by `INBOUND_CONFIG_FILE`. See
+[Inbound consumers](#inbound-consumers). The smallest has one consumer:
 
 ```json
-{"routes": [{"topic": "orders", "endpoint": "orders-receiver", "group": "orders-reader",
+{"consumers": [{"topic": "orders", "endpoint": "orders-receiver", "group": "orders-reader",
   "service": "KafkaMessageReceiver", "operation": "receive", "deadLetterTopic": "orders-dlq"}]}
 ```
 
@@ -68,7 +68,7 @@ The routes are JSON, in `INBOUND_CONFIG` or in a file named by `INBOUND_CONFIG_F
 | `KAFKA_BROKERS` | Your Kafka brokers, comma-separated `host:port`. |
 | `KAFKA_USERNAME`, `KAFKA_PASSWORD` | Your Kafka username and password, if your Kafka needs a login. See [Connecting to Kafka](#connecting-to-kafka). |
 | `KAFKA_TLS` | `true` if your Kafka needs encrypted connections, as hosted Kafka services do. |
-| `INBOUND_CONFIG` or `INBOUND_CONFIG_FILE` | The routes, as JSON, or the path of a file holding them. Exactly one. |
+| `INBOUND_CONFIG` or `INBOUND_CONFIG_FILE` | The consumers, as JSON, or the path of a file holding them. Exactly one. |
 | `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE` | Your Temporal server and namespace, such as `connectors` (required: no default), plus `TEMPORAL_API_KEY` for Temporal Cloud. The namespace needs standalone Nexus operations. |
 
 To work them out and test them in a browser first, use the
@@ -83,16 +83,16 @@ go run ./inbound
 # or build first: go build -o bin/ ./inbound && ./bin/inbound
 ```
 
-The Inbound Connector waits until Kafka has every route's topic and dead-letter topic before it
-starts any route. If one route stops on an error, the others stop too, every consumer group is
-left, and the process exits with an error, for your process manager to restart. Changing the routes
+The Inbound Connector waits until Kafka has every consumer's topic and dead-letter topic before it
+starts any consumer. If one consumer stops on an error, the others stop too, every consumer group is
+left, and the process exits with an error, for your process manager to restart. Changing the consumers
 takes a restart.
 
-Each route reads one message at a time and starts roughly one operation per round trip to
-Temporal. Scale out by running more Inbound Connectors with the same routes, up to one per
-partition of the busiest topic. Every process runs every route; Inbound Connectors with the same routes share each
-route's consumer group (its `group`). To give a busy topic processes of its own, run it
-in a separate deployment with its own routes.
+Each consumer reads one message at a time and starts roughly one operation per round trip to
+Temporal. Scale out by running more Inbound Connectors with the same consumers, up to one per
+partition of the busiest topic. Every process runs every consumer; Inbound Connectors with the same consumers share each
+consumer's Kafka consumer group (its `group`). To give a busy topic processes of its own, run it
+in a separate deployment with its own consumers.
 
 ## Run the Outbound Connector
 
@@ -178,12 +178,12 @@ shown again or saved. **Test** checks:
 - **Kafka** (Outbound Connector): for each topic in `KAFKA_TOPICS`, it connects with the programs'
   own Kafka code, finds the topic, and reads its last message, without joining a consumer group or
   committing anything. A failure shows Kafka's whole error.
-- **Routes** (Inbound Connector), once the routes are valid: every route as resolved, with its
-  defaults filled in; that each route's endpoint exists, and where it leads; then, for each route,
+- **Consumers** (Inbound Connector), once the consumers are valid: every consumer as resolved, with its
+  defaults filled in; that each consumer's endpoint exists, and where it leads; then, for each consumer,
   its topic and last message, as above, and that its dead-letter topic exists.
 
 `INBOUND_CONFIG` is a text area with an **Insert example** button, which fills in an example with
-two routes, and a link to [Inbound routes](#inbound-routes).
+two consumers, and a link to [Inbound consumers](#inbound-consumers).
 
 The page ends with the `export` lines to set, with a `<set NAME>` placeholder for each secret. It
 never changes the program's environment, and it only answers on localhost, since it handles
@@ -252,30 +252,30 @@ The Inbound Connector's namespace needs **standalone Nexus operations**. Confirm
 that they are enabled for your namespace before running it. The Outbound Connector needs no special
 server feature.
 
-## Inbound routes
+## Inbound consumers
 
 The Inbound Connector's topics, and how each is delivered, are JSON: in `INBOUND_CONFIG`, or in a
 file named by `INBOUND_CONFIG_FILE` (set exactly one). A file is easier to keep in version control
 and to mount from a secret or config map; the variable is handy for a one-off.
 
-The JSON has a `defaults` section, then `routes`, one per topic. A route takes each setting from
+The JSON has a `defaults` section, then `consumers`, one per topic. A consumer takes each setting from
 itself, else from `defaults`, else from the built-in default in the table below. `topic`,
-`endpoint` and `group` go on each route, never in `defaults`. `service` and `operation` have no
-built-in default: set them on each route or in `defaults`. An empty string (`""`) or `null` is the same as
-leaving the field out. A route that sets `deadLetterTopic` or `deleteDeadLetters` replaces the other
-from `defaults`, so one route can delete its dead letters while the rest send them to a topic.
+`endpoint` and `group` go on each consumer, never in `defaults`. `service` and `operation` have no
+built-in default: set them on each consumer or in `defaults`. An empty string (`""`) or `null` is the same as
+leaving the field out. A consumer that sets `deadLetterTopic` or `deleteDeadLetters` replaces the other
+from `defaults`, so one consumer can delete its dead letters while the rest send them to a topic.
 Parsing is strict: an unknown key, or a value of the wrong type, is an error, and every problem is
-reported at once, each naming its route (`routes[1] (customers): ...`). Durations are strings, such
+reported at once, each naming its consumer (`consumers[1] (customers): ...`). Durations are strings, such
 as `"1s"` or `"24h"`.
 
-**Consumer groups.** Every route sets its `group`, used as it is; there is no default, so a
+**Consumer groups.** Every consumer sets its `group`, used as it is; there is no default, so a
 missing setting can't silently share a consumer group with another deployment. Inbound Connectors
-with the same route and group share the group and split its partitions. No two routes may have the
-same group, and no topic may be in two routes.
+with the same consumer and group share the group and split its partitions. No two consumers may have the
+same group, and no topic may be in two consumers.
 
 This example is also the setup page's **Insert example**: `defaults` lists every field that can
 have a default, with its built-in value (`service` and `operation`, which have none, name the
-contract's); the first route has only what can't come from `defaults`;
+contract's); the first consumer has only what can't come from `defaults`;
 the second sets every field, clearing the default dead-letter topic so that `deleteDeadLetters` can
 be on.
 
@@ -289,7 +289,7 @@ be on.
     "deleteDeadLetters": false,
     "operationTimeout": "24h"
   },
-  "routes": [
+  "consumers": [
     { "topic": "orders", "endpoint": "orders-receiver", "group": "orders-reader" },
     {
       "topic": "customers",
@@ -306,21 +306,21 @@ be on.
 }
 ```
 
-The fields (generated from `setup/routes.go` with `make docs`):
+The fields (generated from `setup/consumers.go` with `make docs`):
 
-<!-- routes:start -->
+<!-- consumers:start -->
 | Field | In `defaults` | Default | Meaning |
 |---|---|---|---|
-| `topic` | no: on each route | required | The topic to stream. Each topic is in one route only. |
-| `endpoint` | no: on each route | required | The Nexus endpoint the route delivers messages to, one operation per message. It routes to the receiver you implement, `KafkaMessageReceiver.receive`, whose input is `{"value": ...}`, the message's value as a string and nothing else. |
-| `group` | no: on each route | required | The consumer group the route joins, used as is. Inbound Connectors with the same group share the topic's partitions. Don't share it with any other consumer, or with an Inbound Connector in another environment; no two routes may use the same group. |
-| `service` | yes | required | The Nexus service the receiver serves, such as `KafkaMessageReceiver`, the contract's name. Set it on the route or in `defaults`. |
-| `operation` | yes | required | The operation started for each message, such as `receive`, the contract's name. Its input is `{"value": ...}`, the message's value as a string; its output is ignored. Set it on the route or in `defaults`. |
+| `topic` | no: on each consumer | required | The topic to stream. Each topic is in one consumer only. |
+| `endpoint` | no: on each consumer | required | The Nexus endpoint the consumer delivers messages to, one operation per message. It routes to the receiver you implement, `KafkaMessageReceiver.receive`, whose input is `{"value": ...}`, the message's value as a string and nothing else. |
+| `group` | no: on each consumer | required | The consumer group the consumer joins, used as is. Inbound Connectors with the same group share the topic's partitions. Don't share it with any other consumer, or with an Inbound Connector in another environment; no two consumers may use the same group. |
+| `service` | yes | required | The Nexus service the receiver serves, such as `KafkaMessageReceiver`, the contract's name. Set it on the consumer or in `defaults`. |
+| `operation` | yes | required | The operation started for each message, such as `receive`, the contract's name. Its input is `{"value": ...}`, the message's value as a string; its output is ignored. Set it on the consumer or in `defaults`. |
 | `startFrom` | yes | `oldest` | Where a consumer group with no committed offset starts reading a partition: `oldest`, every message still in the topic, or `newest`, only messages written from then on. See [How it works](how-it-works.md#where-reading-starts). |
-| `deadLetterTopic` | yes | none | An existing topic, not one any route streams, for messages that can't be delivered: a value that isn't valid UTF-8, or one too large for an operation's input. Set this or `deleteDeadLetters`, not both. On a route, either one replaces the other from `defaults`. |
+| `deadLetterTopic` | yes | none | An existing topic, not one any consumer streams, for messages that can't be delivered: a value that isn't valid UTF-8, or one too large for an operation's input. Set this or `deleteDeadLetters`, not both. On a consumer, either one replaces the other from `defaults`. |
 | `deleteDeadLetters` | yes | `false` | `true` to log and skip messages that can't be delivered (a value that isn't valid UTF-8, or too large), instead of writing them to `deadLetterTopic`. |
 | `operationTimeout` | yes | `"24h"` | How long each operation may take, such as `"30m"` or `"24h"`. More than 0. |
-<!-- routes:end -->
+<!-- consumers:end -->
 
 ## Environment variables
 
@@ -350,9 +350,9 @@ there, not here.
 
 | Variable | Required | Default | Meaning |
 |---|---|---|---|
-| `INBOUND_CONFIG` | unless INBOUND_CONFIG_FILE is set |  | The routes, as JSON: a `defaults` section, then `routes`, one per topic, each with its `topic` and `endpoint` and any setting that differs from `defaults`. Set this or `INBOUND_CONFIG_FILE`, not both. See [Inbound routes](#inbound-routes). |
-| `INBOUND_CONFIG_FILE` | unless INBOUND_CONFIG is set |  | The path to a file holding the routes, as `INBOUND_CONFIG` would. Set this or `INBOUND_CONFIG`, not both. |
-| `INBOUND_STATUS_INTERVAL` |  | 5m | When nothing has been delivered for this long, such as `5m` or `1h`, the Inbound Connector logs a status line for each route saying which partitions it has and when it last delivered, and again each interval after, so a quiet topic can be told apart from a stalled Inbound Connector. `0` to turn it off. |
+| `INBOUND_CONFIG` | unless INBOUND_CONFIG_FILE is set |  | The consumers, as JSON: a `defaults` section, then `consumers`, one per topic, each with its `topic` and `endpoint` and any setting that differs from `defaults`. Set this or `INBOUND_CONFIG_FILE`, not both. See [Inbound consumers](#inbound-consumers). |
+| `INBOUND_CONFIG_FILE` | unless INBOUND_CONFIG is set |  | The path to a file holding the consumers, as `INBOUND_CONFIG` would. Set this or `INBOUND_CONFIG`, not both. |
+| `INBOUND_STATUS_INTERVAL` |  | 5m | When nothing has been delivered for this long, such as `5m` or `1h`, the Inbound Connector logs a status line for each consumer saying which partitions it has and when it last delivered, and again each interval after, so a quiet topic can be told apart from a stalled Inbound Connector. `0` to turn it off. |
 
 ### Temporal
 

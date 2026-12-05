@@ -151,8 +151,8 @@ deduplicate on the consumer side.
 
 **How fast does the Inbound Connector go, and what does it cost?**
 Each message is its own Nexus operation, so each costs one operation (and whatever your receiver
-runs). Each route reads one message at a time, so an Inbound Connector starts roughly one operation
-per round trip to Temporal per route. To go faster, run more Inbound Connectors in the route's
+runs). Each consumer reads one message at a time, so an Inbound Connector starts roughly one operation
+per round trip to Temporal per consumer. To go faster, run more Inbound Connectors in the consumer's
 consumer group, up to one per partition. See [How it works: cost](docs/how-it-works.md#cost).
 
 **Can my data reach Temporal only encrypted?**
@@ -161,7 +161,7 @@ with your codec, and every payload they send is encrypted before it leaves the p
 workers use the same codec. Messages in Kafka are not changed. See [Encryption](docs/encryption.md).
 
 **Where does reading start — from the beginning of the topic or from now?**
-From the route's `startFrom`: `oldest` (the default) starts at the oldest message still in the topic;
+From the consumer's `startFrom`: `oldest` (the default) starts at the oldest message still in the topic;
 `newest` reads only messages written after the Inbound Connector starts. This applies only when the
 Inbound Connector's consumer group has no committed offsets yet. See
 [How it works: where reading starts](docs/how-it-works.md#where-reading-starts).

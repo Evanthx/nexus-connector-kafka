@@ -15,7 +15,7 @@ The Kafka connector's operations are defined in one file,
 - **`KafkaMessageReceiver`**, which the Inbound Connector calls: `receive`, one call per message,
   whose input is `ReceiveInput`, an object with one field, `value`: the message's value as a string
   (`""` for a null or empty value), and nothing else. Messages whose value isn't valid UTF-8 aren't
-  sent; they go to the dead-letter topic. Implement this service to receive a route's messages.
+  sent; they go to the dead-letter topic. Implement this service to receive a consumer's messages.
 
 The contract also defines every input and output type as JSON Schema. It is the source of truth for
 what a request may contain; the Outbound Connector rejects anything it doesn't allow.

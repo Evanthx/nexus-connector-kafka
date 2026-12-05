@@ -1,12 +1,12 @@
-// Command inbound is the Inbound Connector. It streams the topics its routes name into Temporal:
-// for each route, it joins a consumer group and starts one standalone Nexus operation per message,
-// one message at a time, through the route's Nexus endpoint. It only sends messages in: it doesn't wait for
-// results. Run several to share the topics' partitions; every process runs every route.
+// Command inbound is the Inbound Connector. It streams the topics its consumers name into Temporal:
+// for each consumer, it joins a consumer group and starts one standalone Nexus operation per message,
+// one message at a time, through the consumer's Nexus endpoint. It only sends messages in: it doesn't wait for
+// results. Run several to share the topics' partitions; every process runs every consumer.
 //
 // Settings come from the environment: every variable it reads is listed in setup.Inbound, and the
-// routes are JSON in INBOUND_CONFIG or INBOUND_CONFIG_FILE (setup.RouteFields). It connects to
+// consumers are JSON in INBOUND_CONFIG or INBOUND_CONFIG_FILE (setup.ConsumerFields). It connects to
 // Temporal with the standard TEMPORAL_* variables and the temporal CLI's profile file; one of
-// them must set the namespace, and each route its group, service and operation: none has a default.
+// them must set the namespace, and each consumer its group, service and operation: none has a default.
 package main
 
 import (
@@ -55,8 +55,8 @@ func run() error {
 
 	// Logged before waiting for Kafka, so it shows even if Kafka is slow to answer.
 	log.Print(cfg.report(env, opts))
-	// Every route's topics, sources and dead-letter topics, before any route starts.
-	topics := setup.Topics(cfg.routes)
+	// Every consumer's topics, sources and dead-letter topics, before any consumer starts.
+	topics := setup.Topics(cfg.consumers)
 	if err := s.Ready(ctx, func(ctx context.Context) error { return kafka.ConnectAtStartup(ctx, cfg.kafka, topics) }); err != nil {
 		if errors.Is(err, startup.ErrStopped) {
 			return nil
@@ -65,19 +65,19 @@ func run() error {
 	}
 
 	var deadLetters *kafka.Writer
-	if slices.ContainsFunc(cfg.routes, func(r setup.Route) bool { return !r.DeleteDeadLetters }) {
-		if deadLetters, err = kafka.NewDeadLetterWriter(ctx, cfg.kafka, deadLetterTopics(cfg.routes)); err != nil {
+	if slices.ContainsFunc(cfg.consumers, func(r setup.Consumer) bool { return !r.DeleteDeadLetters }) {
+		if deadLetters, err = kafka.NewDeadLetterWriter(ctx, cfg.kafka, deadLetterTopics(cfg.consumers)); err != nil {
 			return err
 		}
 		defer deadLetters.Close()
 	}
 	var readers []*reader
-	for _, route := range cfg.routes {
-		logger := slog.Default().With("topic", route.Topic)
-		sender, err := newSender(c, route, logger)
+	for _, consumer := range cfg.consumers {
+		logger := slog.Default().With("topic", consumer.Topic)
+		sender, err := newSender(c, consumer, logger)
 		if err == nil {
 			var r *reader
-			r, err = newReader(cfg, route, sender, deadLetters, logger)
+			r, err = newReader(cfg, consumer, sender, deadLetters, logger)
 			readers = append(readers, r)
 		}
 		if err != nil {
@@ -89,14 +89,14 @@ func run() error {
 			return err
 		}
 		log.Printf("Streaming topic %q as group %q to endpoint %q, operation %s/%s",
-			route.Topic, route.Group, route.Endpoint, route.Service, route.Operation)
+			consumer.Topic, consumer.Group, consumer.Endpoint, consumer.Service, consumer.Operation)
 	}
 	return runReaders(ctx, readers)
 }
 
-// newReader joins route's consumer group and returns a reader for it.
-func newReader(cfg config, route setup.Route, sender nexussend.Sender, deadLetters *kafka.Writer, logger *slog.Logger) (*reader, error) {
-	member, err := kafka.NewGroupMember(cfg.kafka, route.Topic, route.Group, route.StartFrom)
+// newReader joins the consumer's Kafka consumer group and returns a reader for it.
+func newReader(cfg config, consumer setup.Consumer, sender nexussend.Sender, deadLetters *kafka.Writer, logger *slog.Logger) (*reader, error) {
+	member, err := kafka.NewGroupMember(cfg.kafka, consumer.Topic, consumer.Group, consumer.StartFrom)
 	if err != nil {
 		return nil, err
 	}
@@ -104,16 +104,16 @@ func newReader(cfg config, route setup.Route, sender nexussend.Sender, deadLette
 		member:            member,
 		sender:            sender,
 		identify:          member.Identity,
-		topic:             route.Topic,
-		group:             route.Group,
-		deadLetterTopic:   route.DeadLetterTopic,
-		deleteDeadLetters: route.DeleteDeadLetters,
+		topic:             consumer.Topic,
+		group:             consumer.Group,
+		deadLetterTopic:   consumer.DeadLetterTopic,
+		deleteDeadLetters: consumer.DeleteDeadLetters,
 		logger:            logger,
 		retryDelay:        nexussend.Backoff,
 		statusInterval:    cfg.statusInterval,
 		partitions:        member.Partitions,
 	}
-	if !route.DeleteDeadLetters {
+	if !consumer.DeleteDeadLetters {
 		r.deadLetters = deadLetters
 	}
 	return r, nil
@@ -135,20 +135,20 @@ func runReaders(ctx context.Context, readers []*reader) error {
 	return g.Wait()
 }
 
-// newSender returns the sender for route's operations: it starts each one on route's endpoint,
+// newSender returns the sender for consumer's operations: it starts each one on consumer's endpoint,
 // retrying until it starts.
-func newSender(c client.Client, route setup.Route, logger *slog.Logger) (nexussend.Sender, error) {
-	nexus, err := nexussend.NewNexus(c, route.Endpoint, route.Service, route.Operation, route.OperationTimeout)
+func newSender(c client.Client, consumer setup.Consumer, logger *slog.Logger) (nexussend.Sender, error) {
+	nexus, err := nexussend.NewNexus(c, consumer.Endpoint, consumer.Service, consumer.Operation, consumer.OperationTimeout)
 	if err != nil {
 		return nil, err
 	}
 	return nexussend.NewRetrying(nexus, nexussend.Backoff, logger), nil
 }
 
-// deadLetterTopics are the dead-letter topics routes write to, once each.
-func deadLetterTopics(routes []setup.Route) []string {
+// deadLetterTopics are the dead-letter topics consumers write to, once each.
+func deadLetterTopics(consumers []setup.Consumer) []string {
 	var topics []string
-	for _, r := range routes {
+	for _, r := range consumers {
 		if !r.DeleteDeadLetters && !slices.Contains(topics, r.DeadLetterTopic) {
 			topics = append(topics, r.DeadLetterTopic)
 		}

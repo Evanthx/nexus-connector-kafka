@@ -16,13 +16,13 @@ import (
 // config is the Inbound Connector's settings, read from the environment by configFrom.
 type config struct {
 	kafka          kafka.Config
-	routes         []setup.Route // from INBOUND_CONFIG or INBOUND_CONFIG_FILE: one per topic
-	source         string        // where the routes came from, for the report
-	statusInterval time.Duration // INBOUND_STATUS_INTERVAL: log a status line after this long with nothing delivered; 0 for never
+	consumers      []setup.Consumer // from INBOUND_CONFIG or INBOUND_CONFIG_FILE: one per topic
+	source         string           // where the consumers came from, for the report
+	statusInterval time.Duration    // INBOUND_STATUS_INTERVAL: log a status line after this long with nothing delivered; 0 for never
 }
 
 // configFrom checks every variable the Inbound Connector reads (setup.Inbound) in env, and the
-// routes, reporting every problem at once, and returns them.
+// consumers, reporting every problem at once, and returns them.
 func configFrom(env settings.Env) (config, error) {
 	vals, err := setup.Inbound.Load(env)
 	if err != nil {
@@ -32,14 +32,14 @@ func configFrom(env settings.Env) (config, error) {
 	if err != nil {
 		return config{}, err
 	}
-	// Load checked the routes already; this reads them again, in case the file changed.
-	routes, source, err := setup.LoadRoutes(env)
+	// Load checked the consumers already; this reads them again, in case the file changed.
+	consumers, source, err := setup.LoadConsumers(env)
 	if err != nil {
 		return config{}, err
 	}
 	return config{
 		kafka:          kafkaCfg,
-		routes:         routes,
+		consumers:      consumers,
 		source:         source,
 		statusInterval: setup.InboundStatusInterval.From(vals),
 	}, nil
@@ -51,22 +51,22 @@ func (c config) report(env settings.Env, temporal client.Options) string {
 	sections := []report.Section{
 		c.kafka.Settings(env),
 		{Title: "Inbound Connector", Settings: []report.Setting{
-			{Name: "routes", Value: c.source},
+			{Name: "consumers", Value: c.source},
 			report.Env(env, "INBOUND_STATUS_INTERVAL", c.statusInterval),
 		}},
 		temporalclient.Section(env, temporal),
 	}
 	var behavior []string
-	for i, r := range c.routes {
-		sections = append(sections, routeSection(i, r))
-		behavior = append(behavior, routeBehavior(r)...)
+	for i, r := range c.consumers {
+		sections = append(sections, consumerSection(i, r))
+		behavior = append(behavior, consumerBehavior(r)...)
 	}
 	return report.Format("Inbound Connector", sections, behavior)
 }
 
-// routeSection is r's resolved settings, each marked with where it came from unless the route
+// consumerSection is r's resolved settings, each marked with where it came from unless the consumer
 // set it.
-func routeSection(i int, r setup.Route) report.Section {
+func consumerSection(i int, r setup.Consumer) report.Section {
 	deadLetters := r.DeadLetterTopic
 	if deadLetters == "" {
 		deadLetters = "(not set)"
@@ -82,11 +82,11 @@ func routeSection(i int, r setup.Route) report.Section {
 		"deleteDeadLetters": strconv.FormatBool(r.DeleteDeadLetters),
 		"operationTimeout":  report.Duration(r.OperationTimeout),
 	}
-	s := report.Section{Title: fmt.Sprintf("Route %d: %s", i, r.Topic)}
-	for _, f := range setup.RouteFields {
+	s := report.Section{Title: fmt.Sprintf("Consumer %d: %s", i, r.Topic)}
+	for _, f := range setup.ConsumerFields {
 		v := values[f.Name]
 		switch r.Origin[f.Name] {
-		case setup.FromRoute:
+		case setup.FromConsumer:
 		case setup.FromDefaults:
 			v += " (from defaults)"
 		default:
@@ -97,8 +97,8 @@ func routeSection(i int, r setup.Route) report.Section {
 	return s
 }
 
-// routeBehavior is what the Inbound Connector will do for r, for the report.
-func routeBehavior(r setup.Route) []string {
+// consumerBehavior is what the Inbound Connector will do for r, for the report.
+func consumerBehavior(r setup.Consumer) []string {
 	undeliverable := fmt.Sprintf("Send messages that can't be delivered (a value that isn't valid UTF-8, or too large for an operation's input) to the topic %q.", r.DeadLetterTopic)
 	if r.DeleteDeadLetters {
 		undeliverable = "Delete messages that can't be delivered (a value that isn't valid UTF-8, or too large for an operation's input): log each one and skip it, so it is never delivered."

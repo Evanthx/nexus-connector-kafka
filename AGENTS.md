@@ -20,14 +20,14 @@ Connector and the Outbound Connector.
 
 | Program | Use it to | How it reaches Temporal |
 |---|---|---|
-| `inbound/` | Move every message from one or more topics into Temporal as it arrives. | For each route (a topic and its endpoint, in JSON), joins a Kafka consumer group and starts one standalone Nexus operation per message, one message at a time, through the route's Nexus endpoint, on a service you implement: `KafkaMessageReceiver.receive`, whose input is `{value}`: the message's value as a string. One-way: it never receives results. |
+| `inbound/` | Move every message from one or more topics into Temporal as it arrives. | For each consumer (a topic and its endpoint, in JSON), joins a Kafka consumer group and starts one standalone Nexus operation per message, one message at a time, through the consumer's Nexus endpoint, on a service you implement: `KafkaMessageReceiver.receive`, whose input is `{value}`: the message's value as a string. One-way: it never receives results. |
 | `outbound/` | Let workflows write to Kafka. | Serves `KafkaService.write` as a Nexus operation behind a Nexus endpoint. Workflows call it, naming a topic on its allowlist (`KAFKA_TOPICS`): from Go with the calling plugin (`kafkacaller`), or from any language through Nexus directly. Its code is the `kafka/outbound` package; `outbound/main.go` only calls `nexushost.Main(outbound.Connector{})`. |
 
 Choose by the user's need. To consume a topic, use the Inbound Connector: the Outbound Connector
 only writes. To write to Kafka, use the Outbound Connector. They can run side by side on the same
 topics.
 
-The Inbound Connector streams every topic in its routes; the Outbound Connector writes to every
+The Inbound Connector streams every topic in its consumers; the Outbound Connector writes to every
 topic in `KAFKA_TOPICS`. No wildcards: exact names only. Topics Kafka marks internal are refused;
 names starting with `_` are fine. Changing topics takes a restart.
 
@@ -52,7 +52,7 @@ namespace is required (the variable or the profile's `namespace`); any name work
 `default`, and these docs use `connectors`. Nexus connectors can share a namespace and are kept
 apart by task queue, so two Outbound Connectors in one namespace, such as one per group of callers
 with different access, need different `NEXUS_TASK_QUEUE` values. Settings that decide where work
-runs or who shares it (namespace, `NEXUS_TASK_QUEUE`, each route's `group`, `service` and
+runs or who shares it (namespace, `NEXUS_TASK_QUEUE`, each consumer's `group`, `service` and
 `operation`) have no default, so a missing one stops the program at startup instead of silently
 sending work to, or sharing a queue or consumer group with, another deployment.
 
@@ -71,7 +71,7 @@ selected Temporal profile file sets beside each `TEMPORAL_*` field.
    `generated/kafkaapi`. Back it with a workflow,
    so the work is durable and isn't bound by a synchronous handler's deadline (under 10 seconds).
    `test/inboundreceiver/main.go` is a working Go example to copy. One receiver can serve several
-   routes, but it can't tell which topic a message came from.
+   consumers, but it can't tell which topic a message came from.
 2. **Make the receiver idempotent.** Delivery is at least once. A message read again (crash,
    rebalance, failed commit) gets the same operation ID, so it never starts a second operation.
    Base the receiver's workflow ID on the Nexus request ID, the same on every attempt to start one
@@ -86,28 +86,28 @@ selected Temporal profile file sets beside each `TEMPORAL_*` field.
    On Temporal Cloud, create it in the Cloud UI or with `tcld`, and allow the Inbound Connector's
    namespace to call it.
 4. **Create the dead-letter topics** in Kafka, or plan to set `deleteDeadLetters` to `true`. Each
-   route needs one or the other, not both. A dead-letter topic can't be a topic any route streams.
-5. **Write the routes** as JSON, in `INBOUND_CONFIG` or a file named by `INBOUND_CONFIG_FILE`
-   (exactly one). A `defaults` section, then `routes`; each route sets `topic`, `endpoint` and
+   consumer needs one or the other, not both. A dead-letter topic can't be a topic any consumer streams.
+5. **Write the consumers** as JSON, in `INBOUND_CONFIG` or a file named by `INBOUND_CONFIG_FILE`
+   (exactly one). A `defaults` section, then `consumers`; each consumer sets `topic`, `endpoint` and
    `group`, and overrides any default:
 
    ```json
    {
      "defaults": { "service": "KafkaMessageReceiver", "operation": "receive",
                    "deadLetterTopic": "dead-letters" },
-     "routes": [
+     "consumers": [
        { "topic": "orders", "endpoint": "orders-receiver", "group": "orders-reader" },
        { "topic": "customers", "endpoint": "customers-receiver", "group": "customers-reader" }
      ]
    }
    ```
 
-   Fields (built-in default): `topic`, `endpoint`, `group` (required, routes only: the consumer
-   group, used as is), `service` and `operation` (required, on the route or in `defaults`; the
+   Fields (built-in default): `topic`, `endpoint`, `group` (required, consumers only: the consumer
+   group, used as is), `service` and `operation` (required, on the consumer or in `defaults`; the
    names the docs use are `KafkaMessageReceiver` and `receive`), `startFrom` (`oldest` or `newest`), `deadLetterTopic`, `deleteDeadLetters`
    (`false`), `operationTimeout` (`"24h"`). Strict: unknown keys are errors. `""` or `null` is the same as
-   leaving a field out. On a route, `deadLetterTopic` or `deleteDeadLetters` replaces the other
-   from `defaults`. No two routes may share a topic or a consumer group. `docs/setup.md#inbound-routes`
+   leaving a field out. On a consumer, `deadLetterTopic` or `deleteDeadLetters` replaces the other
+   from `defaults`. No two consumers may share a topic or a consumer group. `docs/setup.md#inbound-consumers`
    has the full table and example; `make configui`'s **Insert example** fills one in.
 6. **Set the environment and run** `inbound`:
 
@@ -115,15 +115,15 @@ selected Temporal profile file sets beside each `TEMPORAL_*` field.
    |---|---|
    | `KAFKA_BROKERS` | Comma-separated `host:port`. |
    | `KAFKA_USERNAME`, `KAFKA_PASSWORD`, `KAFKA_SASL_MECHANISM`, `KAFKA_TLS*` | Kafka login and TLS, if needed (see Requirements). |
-   | `INBOUND_CONFIG` or `INBOUND_CONFIG_FILE` | The routes from step 5. |
+   | `INBOUND_CONFIG` or `INBOUND_CONFIG_FILE` | The consumers from step 5. |
    | `TEMPORAL_NAMESPACE` | The Inbound Connector's namespace, such as `connectors`. Required (or the profile file's `namespace`). |
 
    Optional: `INBOUND_STATUS_INTERVAL` (`5m`), `KAFKA_CLIENT_LOG_LEVEL` (`warn`). `docs/setup.md`
-   lists every variable. It starts no route until Kafka has every route's topic and dead-letter
+   lists every variable. It starts no consumer until Kafka has every consumer's topic and dead-letter
    topic.
-7. **Scale out** by running more Inbound Connectors with the same routes, up to one per partition.
-   Each route reads one message at a time, roughly one operation start per round trip to Temporal
-   per process, so this is how to go faster. Every process runs every route; split a busy topic
+7. **Scale out** by running more Inbound Connectors with the same consumers, up to one per partition.
+   Each consumer reads one message at a time, roughly one operation start per round trip to Temporal
+   per process, so this is how to go faster. Every process runs every consumer; split a busy topic
    into its own deployment.
 
 ## Run the Outbound Connector
@@ -230,7 +230,7 @@ If configuration and Temporal are OK, both programs log:
 1. A configuration report: every setting, defaults marked, the password shown only as set or not,
    then what the program will do. Read it back to the user to confirm the setup.
 2. `Connected to Kafka brokers=... topics=... cluster=...`, once Kafka has every topic (the
-   Outbound Connector's `KAFKA_TOPICS`; every route's topic and dead-letter topic). Until then, a
+   Outbound Connector's `KAFKA_TOPICS`; every consumer's topic and dead-letter topic). Until then, a
    `WARN Can't reach Kafka or see these topics yet; retrying` every 5 seconds, naming the missing
    `topics=`, with the reason:
    - `connection refused` or a dial error means the brokers are wrong or unreachable.
@@ -245,9 +245,9 @@ If configuration and Temporal are OK, both programs log:
    Fix the cause; the program carries on by itself once Kafka answers.
 
    After startup, `Kafka client:` lines (`KAFKA_CLIENT_LOG_LEVEL`, warn by default), the consumer
-   group's partition lines, and each route's `Waiting for messages` status line (every route's lines
-   carry `topic=`) show why a stream stopped moving. One route stalled (endpoint missing, Temporal
-   unreachable) doesn't hold up the others; a route that fails for good stops them all, and the
+   group's partition lines, and each consumer's `Waiting for messages` status line (every consumer's lines
+   carry `topic=`) show why a stream stopped moving. One consumer stalled (endpoint missing, Temporal
+   unreachable) doesn't hold up the others; a consumer that fails for good stops them all, and the
    process exits non-zero. `docs/troubleshooting.md` explains each.
 
 Then:
@@ -313,18 +313,18 @@ programs; it shows each variable with its help and default, secrets only as set 
 - **Kafka** (Outbound Connector): for each topic in `KAFKA_TOPICS`, `kafka.Identify`, then
   `kafka.ReadLast` (the topic's last message, no consumer group, nothing committed) with the
   programs' own Kafka code, showing Kafka's whole error on failure.
-- **Routes** (Inbound Connector, once the routes are valid): every route resolved; that each
-  route's endpoint exists; then each route's topic as above, and that its dead-letter topic exists.
+- **Consumers** (Inbound Connector, once the consumers are valid): every consumer resolved; that each
+  consumer's endpoint exists; then each consumer's topic as above, and that its dead-letter topic exists.
 
-`INBOUND_CONFIG` is a text area with **Insert example** (`setup.RoutesExample`) and a link to
-docs/setup.md#inbound-routes.
+`INBOUND_CONFIG` is a text area with **Insert example** (`setup.ConsumersExample`) and a link to
+docs/setup.md#inbound-consumers.
 
 It changes no environment; it lists the `export` lines to set where the program runs.
 
 ## Try it locally first
 
 `docs/testing.md` has the full demo walkthrough with a local dev server and Docker Kafka
-(`test/kafka/`): the Inbound Connector with two routes (`test/kafka/routes.json`) and the example
+(`test/kafka/`): the Inbound Connector with two consumers (`test/kafka/consumers.json`) and the example
 receiver, and one Outbound Connector allowing two topics with the example caller. Run it top to bottom without stopping programs in between.
 
 ## Changing the code
@@ -362,11 +362,11 @@ Needs Go SDK v1.50 or later (the standalone Nexus client).
   `settings.PositiveInt`, `settings.Minutes`, ...) where one fits. Then run `make docs`; a test fails while
   docs/setup.md is stale. A rule between variables, such as "`INBOUND_CONFIG` or
   `INBOUND_CONFIG_FILE`, not both", goes in the `Program`'s `Rules`.
-- **A new per-route setting of the Inbound Connector goes in `setup.RouteFields`** (`setup/routes.go`):
-  name, help, default and parse, a field on `setup.Route`, the built-in default in `builtIn`, the
-  example (`RoutesExample`: in `defaults` and the second route), any rule in `routeRules`, the
-  report (`routeSection`, `routeBehavior` in `inbound/config.go`) and `make docs` (the routes table
-  between `routes:start` and `routes:end`). Never read the environment directly
+- **A new per-consumer setting of the Inbound Connector goes in `setup.ConsumerFields`** (`setup/consumers.go`):
+  name, help, default and parse, a field on `setup.Consumer`, the built-in default in `builtIn`, the
+  example (`ConsumersExample`: in `defaults` and the second consumer), any rule in `consumerRules`, the
+  report (`consumerSection`, `consumerBehavior` in `inbound/config.go`) and `make docs` (the consumers table
+  between `consumers:start` and `consumers:end`). Never read the environment directly
   (`os.Getenv`, `os.LookupEnv`, `os.Environ`, ...): only `nexus-connector-shared/settings/env.go`
   may, and its `nobypass_test.go` fails otherwise.
 - Add a new setting to the program's startup report too (`config.report` in `inbound/config.go`,
@@ -415,7 +415,7 @@ Needs Go SDK v1.50 or later (the standalone Nexus client).
   Connector sends only its value. `Record.Tombstone` marks a null value; dead letters keep the null.
 - `GroupMember.Next` polls for one record at a time (`PollRecords(ctx, 1)`) and returns a
   `Message`, or an empty one when a rebalance is waiting.
-- `startOffset` and kgo's `ConsumeResetOffset` implement a route's `startFrom` for the Inbound
+- `startOffset` and kgo's `ConsumeResetOffset` implement a consumer's `startFrom` for the Inbound
   Connector. The topic is an argument everywhere (`Identify`, `ReadLast`, `NewGroupMember`), not
   part of `Config`, since one process uses several. `TopicIdentity.Internal` marks a topic Kafka
   keeps for itself. `listBounds` serves both `GroupMember` and `ReadLast`.
@@ -425,11 +425,11 @@ Needs Go SDK v1.50 or later (the standalone Nexus client).
   dialing Temporal, because kgo connects lazily and would otherwise wait silently.
 
 **`inbound/`**
-- `main.run` builds one `reader` per route (`newReader`: its own `GroupMember`, sender from
+- `main.run` builds one `reader` per consumer (`newReader`: its own `GroupMember`, sender from
   `newSender`, and logger `With("topic", ...)`; one dead-letter `Writer` shared, from `kafka.NewDeadLetterWriter`, whose limit on a record is each
   dead-letter topic's `max.message.bytes`, not kgo's default of about 1 MB, so a dead letter for any
   record Kafka accepted fits; if it can't read the topics' configs it warns and keeps the default) after `Ready` waits
-  for every route's topics, then `runReaders` runs them under `errgroup.WithContext`: the first
+  for every consumer's topics, then `runReaders` runs them under `errgroup.WithContext`: the first
   error cancels the rest, and each reader closes its member (leaving its group) before
   `runReaders` returns.
 - `reader.run` loops: `Next`, then `deliver`, then `Commit`, one message at a time.
@@ -438,18 +438,18 @@ Needs Go SDK v1.50 or later (the standalone Nexus client).
     `deadLetter` with `errNotUTF8` instead, never sent.
   - `Commit` uses a context that survives shutdown.
 - `reader` sends each operation through a `nexussend.Sender` built by `newSender` in `main.go`:
-  `Retrying` around `Nexus`, one per route. There is no rate limit.
+  `Retrying` around `Nexus`, one per consumer. There is no rate limit.
 - Only two things go to the dead-letter topic: a message whose value isn't valid UTF-8
   (`errNotUTF8`, checked before sending), and a message whose start the server refuses with an
   `InvalidArgument` saying the input exceeds the size limit, or that gRPC refuses as larger than its
   message limit (`ResourceExhausted` with no cause, "message larger than max"), which comes first for
   a large enough input (`refusedAsTooLarge`). Throttling and quotas (`ResourceExhausted` with a
   cause) are retried. Every other error retries forever, so an outage stalls
-  the stream instead of draining it into dead letters. A route's `deleteDeadLetters`
+  the stream instead of draining it into dead letters. A consumer's `deleteDeadLetters`
   makes `deadLetter` log and skip instead. A dead letter Kafka refuses for good (`ErrRejected`, such
   as `MESSAGE_TOO_LARGE`) is logged as such, with the fix, and retried: the message is never dropped,
-  so the route waits, uncommitted, until the topic is fixed and the program restarted.
-- `reportStatus` (`status.go`) logs, per route, `Waiting for messages` with the member's partitions every
+  so the consumer waits, uncommitted, until the topic is fixed and the program restarted.
+- `reportStatus` (`status.go`) logs, per consumer, `Waiting for messages` with the member's partitions every
   `INBOUND_STATUS_INTERVAL` (5m; 0 off) in which nothing was delivered.
 - The operation ID (`operationid.go`) is `kafka-<source>-<partition>-<offset>`. `sourceKey` hashes cluster ID,
   topic ID, topic, and group as a JSON array, which can't be ambiguous, and the identity is
@@ -501,12 +501,12 @@ Needs Go SDK v1.50 or later (the standalone Nexus client).
   `Outbound`, the Outbound Connector's `connector.Settings` (the Kafka section, `KAFKA_TOPICS`, the
   Network section, the Kafka rules); `nexushost.Program(outbound.Connector{})` adds
   `NEXUS_TASK_QUEUE` first and the Temporal section last. Every variable, in sections, with its
-  check, plus the Inbound Connector's routes rule.
-  `setup/topics.go` is `KAFKA_TOPICS` and `CheckTopicName`. `setup/routes.go` is the routes:
-  `RouteFields` (one table for parsing, docs and example), `ParseRoutes` (strict JSON, every problem
-  at once, `routes[i] (topic)` labels, line and column for syntax errors), `routeRules`,
-  `LoadRoutes` (`INBOUND_CONFIG` or the file `INBOUND_CONFIG_FILE` names; a file, not the
-  environment), `Topics`, `RoutesMarkdown` and `RoutesExample`. The
+  check, plus the Inbound Connector's consumers rule.
+  `setup/topics.go` is `KAFKA_TOPICS` and `CheckTopicName`. `setup/consumers.go` is the consumers:
+  `ConsumerFields` (one table for parsing, docs and example), `ParseConsumers` (strict JSON, every problem
+  at once, `consumers[i] (topic)` labels, line and column for syntax errors), `consumerRules`,
+  `LoadConsumers` (`INBOUND_CONFIG` or the file `INBOUND_CONFIG_FILE` names; a file, not the
+  environment), `Topics`, `ConsumersMarkdown` and `ConsumersExample`. The
   Kafka section is `KafkaSection` (`setup/kafka.go`), shared by both; the Temporal section
   lists the variables envconfig reads, unchecked. They live in a package of their own because
   `inbound` is a main package, which configui can't import, both programs share the Kafka section,
@@ -555,19 +555,22 @@ Needs Go SDK v1.50 or later (the standalone Nexus client).
 **`configui/`**
 - The setup page, never imported by either program. The page is `nexus-connector-shared/configui`
   (it renders only from `/api/settings`; its own tests use made-up programs); this repo's
-  `main.go` runs it and `connector.go` lists the two programs and their Kafka checks (`checkKafka`, `checkRoutes`). A test runs against a `settings.Map` built from the process's environment
+  `main.go` runs it and `connector.go` lists the two programs and their Kafka checks (`checkKafka`, `checkConsumers`). A test runs against a `settings.Map` built from the process's environment
   with the page's values in place of every variable the program owns; nothing calls `os.Setenv`.
 - `GET /api/settings`: the programs and the environment's values. Secrets are sent only as set or
   not set. `POST /api/test`: the Settings, Temporal and Kafka checks; secret values are redacted
   from every message.
 - `connector.go`: the Outbound Connector's Check runs `checkKafka` per allowed topic; the Inbound
-  Connector's is `checkRoutes` (resolved routes, each endpoint looked up with its own Temporal
-  client from `temporalclient.Options`, then Kafka per route), so the shared page's API is
+  Connector's is `checkConsumers` (resolved consumers, each endpoint looked up with its own Temporal
+  client from `temporalclient.Options`, then Kafka per consumer), so the shared page's API is
   unchanged. The shared page renders `settings.Variable`'s `Multiline`, `Example` and `HelpURL`.
 - `localOnly` refuses a non-localhost `Host` and non-JSON POSTs, so other sites can't use it
   through the browser.
 - `kafka.ReadLast` (`kafka/last.go`) reads each partition's last offset with no consumer group,
-  and keeps the message with the latest timestamp; on a tie, the higher partition.
+  and keeps the message with the latest timestamp; on a tie, the higher partition. If every
+  partition ends in a transaction marker (a transactional producer's topic), it finds nothing by
+  the deadline and returns `ErrNoneAtEnd`, which the Check reports as passed: it connected and read
+  without error. An empty topic passes too.
 - `configui/gendocs` writes docs/setup.md's tables between the `settings:start` and `settings:end`
   markers (`make docs`); its test fails if they are stale.
 
@@ -583,7 +586,7 @@ Needs Go SDK v1.50 or later (the standalone Nexus client).
 - `nexus-connector-shared/test/encryption`: the demo AES-GCM codec (`DEMO_ENCRYPTION_KEY`) and `codecserver`. The caller and the
   receiver use it in blocks marked `BEGIN ENCRYPTION (optional)` / `END ENCRYPTION (optional)`, plus
   an import marked `ENCRYPTION (optional)`; deleting them leaves working code.
-- `kafka/`: docker-compose, `.env`, `routes.json` (the demo's two inbound routes), plus seed,
+- `kafka/`: docker-compose, `.env`, `consumers.json` (the demo's two inbound consumers), plus seed,
   produce, consume, and configui scripts. Seed creates `customers`, `orders` and `dead-letters`, and
   writes 10 messages to `customers` and 3 to `orders`.
 

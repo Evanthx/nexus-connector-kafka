@@ -521,12 +521,12 @@ func TestIdentify(t *testing.T) {
 	require.NotEmpty(t, id.TopicID)
 }
 
-// inboundEnv is a valid Inbound Connector environment, with one route, with vars added; an empty
+// inboundEnv is a valid Inbound Connector environment, with one consumer, with vars added; an empty
 // value unsets a variable.
 func inboundEnv(vars settings.Map) settings.Map {
 	env := settings.Map{
 		"KAFKA_BROKERS": "localhost:9092",
-		"INBOUND_CONFIG": `{"routes": [{"topic": "events", "endpoint": "ep", "group": "events-reader", ` +
+		"INBOUND_CONFIG": `{"consumers": [{"topic": "events", "endpoint": "ep", "group": "events-reader", ` +
 			`"service": "KafkaMessageReceiver", "operation": "receive", "deadLetterTopic": "events-dlq"}]}`,
 	}
 	for k, v := range vars {
@@ -542,8 +542,8 @@ func inboundEnv(vars settings.Map) settings.Map {
 func TestConfigFrom(t *testing.T) {
 	cfg, err := configFrom(inboundEnv(nil))
 	require.NoError(t, err)
-	require.Len(t, cfg.routes, 1)
-	r := cfg.routes[0]
+	require.Len(t, cfg.consumers, 1)
+	r := cfg.consumers[0]
 	require.Equal(t, "events", r.Topic)
 	require.Equal(t, "events-reader", r.Group)
 	require.Equal(t, "ep", r.Endpoint)
@@ -554,19 +554,19 @@ func TestConfigFrom(t *testing.T) {
 	require.Equal(t, "INBOUND_CONFIG", cfg.source)
 	require.Equal(t, 5*time.Minute, cfg.statusInterval)
 
-	_, err = configFrom(inboundEnv(settings.Map{"INBOUND_CONFIG": `{"routes": [{"topic": "events"}]}`}))
-	require.ErrorContains(t, err, "routes[0] (events): set endpoint")
+	_, err = configFrom(inboundEnv(settings.Map{"INBOUND_CONFIG": `{"consumers": [{"topic": "events"}]}`}))
+	require.ErrorContains(t, err, "consumers[0] (events): set endpoint")
 
 	_, err = configFrom(inboundEnv(settings.Map{"INBOUND_CONFIG": ""}))
-	require.EqualError(t, err, "set INBOUND_CONFIG to the routes, as JSON, or INBOUND_CONFIG_FILE to a file holding them")
+	require.EqualError(t, err, "set INBOUND_CONFIG to the consumers, as JSON, or INBOUND_CONFIG_FILE to a file holding them")
 }
 
-// The startup report shows every route's settings, marks where each came from, never shows the
-// password, and says what each route will do.
+// The startup report shows every consumer's settings, marks where each came from, never shows the
+// password, and says what each consumer will do.
 func TestReport(t *testing.T) {
 	env := inboundEnv(settings.Map{
 		"KAFKA_USERNAME": "connector", "KAFKA_PASSWORD": "secret-password",
-		"INBOUND_CONFIG": `{"defaults": {"operationTimeout": "2h", "service": "KafkaMessageReceiver", "operation": "receive"}, "routes": [
+		"INBOUND_CONFIG": `{"defaults": {"operationTimeout": "2h", "service": "KafkaMessageReceiver", "operation": "receive"}, "consumers": [
 			{"topic": "events", "endpoint": "ep", "group": "eg", "deadLetterTopic": "events-dlq"},
 			{"topic": "orders", "endpoint": "op", "group": "og", "deleteDeadLetters": true, "operationTimeout": "1h"}]}`,
 	})
@@ -575,9 +575,9 @@ func TestReport(t *testing.T) {
 	report := cfg.report(env, client.Options{Namespace: "connectors", HostPort: "localhost:7233"})
 	require.NotContains(t, report, "secret-password")
 	require.Contains(t, report, "KAFKA_PASSWORD is set")
-	require.Regexp(t, `routes +INBOUND_CONFIG\n`, report)
-	require.Contains(t, report, "Route 0: events")
-	require.Contains(t, report, "Route 1: orders")
+	require.Regexp(t, `consumers +INBOUND_CONFIG\n`, report)
+	require.Contains(t, report, "Consumer 0: events")
+	require.Contains(t, report, "Consumer 1: orders")
 	require.Regexp(t, `operationTimeout +2h \(from defaults\)`, report)
 	require.Regexp(t, `operationTimeout +1h\n`, report)
 	for _, gone := range []string{"batchSize", "batchTimeLimit", "maxInputBytes", "ordering", "maxMessagesPerMinute"} {
@@ -680,9 +680,9 @@ func TestReportStatus_StillDelivering(t *testing.T) {
 	require.NotContains(t, buf.String(), "Waiting for messages")
 }
 
-// newRouteReader joins group for topic and returns a reader that sends through sender, not yet
+// newConsumerReader joins group for topic and returns a reader that sends through sender, not yet
 // running.
-func newRouteReader(t *testing.T, cfg kafka.Config, topic, group string, sender nexussend.Sender) *reader {
+func newConsumerReader(t *testing.T, cfg kafka.Config, topic, group string, sender nexussend.Sender) *reader {
 	t.Helper()
 	member, err := kafka.NewGroupMember(cfg, topic, group, kafka.StartFromOldest)
 	require.NoError(t, err)
@@ -710,14 +710,14 @@ func groupMembers(t *testing.T, cfg kafka.Config, group string) int {
 	return len(groups[group].Members)
 }
 
-// When one route fails, every route stops: runReaders returns that route's error, and every member,
-// the healthy route's too, has left its group, so the partitions go to other Inbound Connectors.
-func TestRunReaders_OneRouteFailingStopsEveryRoute(t *testing.T) {
+// When one consumer fails, every consumer stops: runReaders returns that consumer's error, and every member,
+// the healthy consumer's too, has left its group, so the partitions go to other Inbound Connectors.
+func TestRunReaders_OneConsumerFailingStopsEveryConsumer(t *testing.T) {
 	cfg := testenv.Kafka(t)
 	produce(t, cfg, 0, "c0")
 	starter := newFakeStarter()
-	customers := newRouteReader(t, cfg, testenv.Topic, "customers-group", starter)
-	orders := newRouteReader(t, cfg, testenv.OrdersTopic, "orders-group", starter)
+	customers := newConsumerReader(t, cfg, testenv.Topic, "customers-group", starter)
+	orders := newConsumerReader(t, cfg, testenv.OrdersTopic, "orders-group", starter)
 
 	done := make(chan error, 1)
 	go func() { done <- runReaders(context.Background(), []*reader{customers, orders}) }()
@@ -729,13 +729,13 @@ func TestRunReaders_OneRouteFailingStopsEveryRoute(t *testing.T) {
 	case err := <-done:
 		require.ErrorContains(t, err, `streaming the topic "customers" stopped`)
 	case <-time.After(30 * time.Second):
-		t.Fatal("runReaders didn't stop when a route failed")
+		t.Fatal("runReaders didn't stop when a consumer failed")
 	}
-	require.Zero(t, groupMembers(t, cfg, "orders-group"), "the healthy route left its group")
+	require.Zero(t, groupMembers(t, cfg, "orders-group"), "the healthy consumer left its group")
 }
 
-// A route whose endpoint doesn't exist retries forever, and the other route still delivers.
-func TestRunReaders_RoutesAreIsolated(t *testing.T) {
+// A consumer whose endpoint doesn't exist retries forever, and the other consumer still delivers.
+func TestRunReaders_ConsumersAreIsolated(t *testing.T) {
 	cfg := testenv.Kafka(t)
 	produce(t, cfg, 0, "c0")
 	produceTo(t, cfg, testenv.OrdersTopic, 1, "o0")
@@ -743,8 +743,8 @@ func TestRunReaders_RoutesAreIsolated(t *testing.T) {
 		return errors.New("endpoint not found")
 	})
 	starter := newFakeStarter()
-	customers := newRouteReader(t, cfg, testenv.Topic, "customers-group", stuck)
-	orders := newRouteReader(t, cfg, testenv.OrdersTopic, "orders-group", starter)
+	customers := newConsumerReader(t, cfg, testenv.Topic, "customers-group", stuck)
+	orders := newConsumerReader(t, cfg, testenv.OrdersTopic, "orders-group", starter)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)

@@ -10,7 +10,7 @@ The Kafka connector ships as two programs: the Inbound Connector and the Outboun
 | `inbound/` | Method 1: the Inbound Connector, which streams each message into Temporal. |
 | `kafka/outbound/` | Method 2: the Outbound Connector, which serves `write` as a Nexus operation, as a `connector.Connector` that `nexushost` runs. `kafka/outbound/kafkacaller` is its calling plugin, for callers' Go workers ([Calling with the plugin](calling-with-plugin.md)). |
 | `outbound/` | The Outbound Connector's command: `main` only calls `nexushost.Main(outbound.Connector{})`. |
-| `setup/` | Every environment variable each program reads (`setup.Inbound`; `setup.Outbound`, the Outbound Connector's own, to which `nexushost` adds `NEXUS_TASK_QUEUE` and the Temporal section), with its help, default and check; `kafka.go` has the Kafka variables both programs read, `topics.go` the Outbound Connector's `KAFKA_TOPICS`, and `routes.go` the Inbound Connector's routes (JSON), field by field. The programs load their configuration through it. |
+| `setup/` | Every environment variable each program reads (`setup.Inbound`; `setup.Outbound`, the Outbound Connector's own, to which `nexushost` adds `NEXUS_TASK_QUEUE` and the Temporal section), with its help, default and check; `kafka.go` has the Kafka variables both programs read, `topics.go` the Outbound Connector's `KAFKA_TOPICS`, and `consumers.go` the Inbound Connector's consumers (JSON), field by field. The programs load their configuration through it. |
 | `configui/` | The setup page (`make configui`): `connector.go` lists the two programs and their Kafka checks; the page itself is in `nexus-connector-shared/configui`. It shows `setup.Inbound` and `nexushost.Program(outbound.Connector{})`, tests values without changing any environment, and lists the `export` lines; see [Setup](setup.md#work-out-your-settings-in-a-browser). Not part of either program. `configui/gendocs` writes `docs/setup.md`'s tables (`make docs`). |
 | `generated/kafkaapi/` | Go types for the contract, generated from `kafka.nexusrpc.yaml`. |
 | `version/` | `Version`, the release version; the release workflows tag a release `v<Version>` (see [Releasing](../RELEASING.md)). |
@@ -28,7 +28,7 @@ description for the Outbound Connector's Nexus endpoint.
   `topic`, `key` (optional), `value` and `headers`; its output is the message's `partition` and
   `offset`.
 - **`KafkaMessageReceiver`**, which the Inbound Connector calls: `receive`, one call per message.
-  You implement it to receive a route's messages.
+  You implement it to receive a consumer's messages.
 
 `receive`'s input is `ReceiveInput`, an object with one field, `value`: the message's value as a
 string, and nothing else: no topic, partition, offset, key, headers or timestamp, so the receiver needs to know nothing about Kafka. A message
@@ -53,13 +53,13 @@ a string in `ReceiveInput.value`.
 
 ## Reading one message at a time
 
-Each route reads one message at a time: it waits until Kafka has one, starts its operation,
+Each consumer reads one message at a time: it waits until Kafka has one, starts its operation,
 commits it, then reads the next. Messages from one partition are always read in order.
 
 ## Where reading starts
 
 A group that has committed offsets continues after them. For a partition the group has no committed
-offset for (a new group, or a partition added to the topic), the route's `startFrom` decides: `oldest`,
+offset for (a new group, or a partition added to the topic), the consumer's `startFrom` decides: `oldest`,
 the default, starts at the oldest message still in the topic, and `newest` reads only messages
 written from then on. The Inbound Connector commits a start chosen this way before reading from it,
 so an Inbound Connector that stops before its first commit starts at the same place even with
@@ -67,26 +67,26 @@ so an Inbound Connector that stops before its first commit starts at the same pl
 
 ## The Inbound Connector
 
-The Inbound Connector streams one or more topics, each a **route** in its JSON configuration
-(`INBOUND_CONFIG` or `INBOUND_CONFIG_FILE`; see [Inbound routes](setup.md#inbound-routes)). Each
-route runs on its own: its own Kafka client and consumer group, its own sender,
-and its own log lines, marked `topic=`. A route that can't deliver, such as one whose endpoint is
-missing, retries without holding up the others. A route that fails for good (its Kafka client
-closing) stops every route: each leaves its consumer group and the process exits with the error.
-The process starts no route until Kafka has every route's topic and dead-letter topic.
+The Inbound Connector streams one or more topics, each a **consumer** in its JSON configuration
+(`INBOUND_CONFIG` or `INBOUND_CONFIG_FILE`; see [Inbound consumers](setup.md#inbound-consumers)). Each
+consumer runs on its own: its own Kafka client and consumer group, its own sender,
+and its own log lines, marked `topic=`. A consumer that can't deliver, such as one whose endpoint is
+missing, retries without holding up the others. A consumer that fails for good (its Kafka client
+closing) stops every consumer: each leaves its consumer group and the process exits with the error.
+The process starts no consumer until Kafka has every consumer's topic and dead-letter topic.
 
-Each route is a live member of its consumer group (the route's `group`, which every route must
+Each consumer is a live member of its consumer group (the consumer's `group`, which every consumer must
 set: there is no default, so a missing one can't silently share another deployment's group). Kafka splits the topic's partitions among the group's
-members, so running more Inbound Connectors with the same routes spreads the load, up to one per
+members, so running more Inbound Connectors with the same consumers spreads the load, up to one per
 partition. When one stops, Kafka gives its partitions to the others. Every process runs every
-route; to give a busy topic processes of its own, run it in a separate deployment.
+consumer; to give a busy topic processes of its own, run it in a separate deployment.
 
-For each message, it starts one standalone Nexus operation through the route's `endpoint`, whose
+For each message, it starts one standalone Nexus operation through the consumer's `endpoint`, whose
 input is `{value}`, the message's value as a string, with the summary `Kafka <topic>/<partition>/<offset>`. It doesn't wait for the operation to finish. Once
 Temporal accepts it, it commits the message and reads the next.
 
-**Throughput.** Each route starts roughly one operation per round trip to Temporal, per process.
-To go faster, run more Inbound Connectors in the route's group, up to one per partition.
+**Throughput.** Each consumer starts roughly one operation per round trip to Temporal, per process.
+To go faster, run more Inbound Connectors in the consumer's group, up to one per partition.
 
 **Nothing comes back.** The Inbound Connector only sends messages in. It doesn't receive the
 operations' results, and it can't send replies to Kafka. A service that needs to send something back
@@ -106,17 +106,17 @@ operation is never run twice: a failed one was delivered, and is handled in Temp
 **A message is never delivered to two operations.** A message read again gets the same ID, so it
 attaches to its operation or counts as delivered.
 
-**The dead-letter topic.** A message goes to the route's `deadLetterTopic` when no retry could deliver
+**The dead-letter topic.** A message goes to the consumer's `deadLetterTopic` when no retry could deliver
 it: its value isn't valid UTF-8, so it can't be sent as a string (it is never sent), or the server
 refuses it as too large ("exceeds size limit", or gRPC's own "message larger than max", which comes
 first for a large enough input). The dead letter keeps the message's key, value and
-headers, and adds headers saying where it came from and why. Set a route's `deleteDeadLetters` to `true` to delete undeliverable
+headers, and adds headers saying where it came from and why. Set a consumer's `deleteDeadLetters` to `true` to delete undeliverable
 messages instead. Every other error (Temporal unreachable, missing endpoint, etc.) is retried with
 backoff until it works. The stream waits rather than drain into dead letters.
 
 **When an Inbound Connector operation fails.** Once Temporal accepts an operation, it is durable. An
 operation still ends unsuccessfully if the receiving service fails it, it is cancelled or
-terminated, or it runs past the route's `operationTimeout`. To find these:
+terminated, or it runs past the consumer's `operationTimeout`. To find these:
 
 ```bash
 temporal nexus operation list --namespace connectors \

@@ -32,10 +32,10 @@ var programs = []configui.Program{
 	{
 		Settings:      setup.Inbound,
 		ClientOptions: temporalclient.Options,
-		// No endpoint targets the Inbound Connector: it calls one per route, which checkRoutes
+		// No endpoint targets the Inbound Connector: it calls one per consumer, which checkConsumers
 		// looks up.
 		Check: func(ctx context.Context, env settings.Env, _ map[string]string) configui.Check {
-			return checkRoutes(ctx, env)
+			return checkConsumers(ctx, env)
 		},
 	},
 	{
@@ -68,23 +68,23 @@ var (
 	readTimeout     = 15 * time.Second
 )
 
-// endpointTimeout bounds looking up the routes' endpoints in Temporal.
+// endpointTimeout bounds looking up the consumers' endpoints in Temporal.
 var endpointTimeout = 10 * time.Second
 
-// checkRoutes is the Inbound Connector's check: the routes as resolved, that each route's endpoint
-// exists in Temporal, then Kafka for each route. It runs only once the routes are valid.
-func checkRoutes(ctx context.Context, env settings.Env) configui.Check {
-	c := configui.Check{Title: "Routes"}
-	routes, _, err := setup.LoadRoutes(env)
+// checkConsumers is the Inbound Connector's check: the consumers as resolved, that each consumer's endpoint
+// exists in Temporal, then Kafka for each consumer. It runs only once the consumers are valid.
+func checkConsumers(ctx context.Context, env settings.Env) configui.Check {
+	c := configui.Check{Title: "Consumers"}
+	consumers, _, err := setup.LoadConsumers(env)
 	if err != nil {
-		c.Skipped = "Fix the routes first: the Settings check lists what is wrong."
+		c.Skipped = "Fix the consumers first: the Settings check lists what is wrong."
 		return c
 	}
-	for i, r := range routes {
-		c.Passed = append(c.Passed, describeRoute(i, r))
+	for i, r := range consumers {
+		c.Passed = append(c.Passed, describeConsumer(i, r))
 	}
-	checkEndpoints(ctx, env, routes, &c)
-	for _, r := range routes {
+	checkEndpoints(ctx, env, consumers, &c)
+	for _, r := range consumers {
 		if checkKafka(ctx, env, r.Topic, &c) && r.DeadLetterTopic != "" {
 			checkDeadLetterTopic(ctx, env, r.DeadLetterTopic, &c)
 		}
@@ -92,19 +92,19 @@ func checkRoutes(ctx context.Context, env settings.Env) configui.Check {
 	return c
 }
 
-// describeRoute is route i, resolved, in one line.
-func describeRoute(i int, r setup.Route) string {
+// describeConsumer is consumer i, resolved, in one line.
+func describeConsumer(i int, r setup.Consumer) string {
 	deadLetters := fmt.Sprintf("dead letters to %q", r.DeadLetterTopic)
 	if r.DeleteDeadLetters {
 		deadLetters = "dead letters deleted"
 	}
-	return fmt.Sprintf("Route %d: topic %q to endpoint %q (%s/%s), group %q, start from %s, one operation per message (input: {\"value\": ...}, its value as a string), "+
+	return fmt.Sprintf("Consumer %d: topic %q to endpoint %q (%s/%s), group %q, start from %s, one operation per message (input: {\"value\": ...}, its value as a string), "+
 		"operations allowed %s, %s.",
 		i, r.Topic, r.Endpoint, r.Service, r.Operation, r.Group, r.StartFrom, r.OperationTimeout, deadLetters)
 }
 
-// checkEndpoints looks up each route's endpoint in Temporal, connecting as the program would.
-func checkEndpoints(ctx context.Context, env settings.Env, routes []setup.Route, c *configui.Check) {
+// checkEndpoints looks up each consumer's endpoint in Temporal, connecting as the program would.
+func checkEndpoints(ctx context.Context, env settings.Env, consumers []setup.Consumer, c *configui.Check) {
 	opts, err := temporalclient.Options(env)
 	if err != nil {
 		return // the Temporal check reports it
@@ -114,11 +114,11 @@ func checkEndpoints(ctx context.Context, env settings.Env, routes []setup.Route,
 	defer cancel()
 	cl, err := client.DialContext(ctx, opts)
 	if err != nil {
-		c.Warnings = append(c.Warnings, "Couldn't connect to Temporal to look up the routes' endpoints; the Temporal check says why.")
+		c.Warnings = append(c.Warnings, "Couldn't connect to Temporal to look up the consumers' endpoints; the Temporal check says why.")
 		return
 	}
 	defer cl.Close()
-	for _, r := range routes {
+	for _, r := range consumers {
 		resp, err := cl.OperatorService().ListNexusEndpoints(ctx, &operatorservice.ListNexusEndpointsRequest{PageSize: 1, Name: r.Endpoint})
 		switch {
 		case err != nil:
@@ -156,6 +156,9 @@ func checkKafka(ctx context.Context, env settings.Env, topic string, c *configui
 	rec, ok, err := kafka.ReadLast(readCtx, cfg, topic)
 	cancel()
 	switch {
+	case errors.Is(err, kafka.ErrNoneAtEnd):
+		c.Passed = append(c.Passed, fmt.Sprintf("Connected to the topic %q and read it, but found no message at its end to show: "+
+			"its last entries are transaction markers, as a transactional producer writes.", topic))
 	case err != nil:
 		c.Problems = append(c.Problems, fmt.Sprintf("Read the last message of %q: %s", topic, withTimeout(err, readTimeout)))
 	case !ok:
@@ -166,7 +169,7 @@ func checkKafka(ctx context.Context, env settings.Env, topic string, c *configui
 	return true
 }
 
-// checkDeadLetterTopic checks that a route's dead-letter topic exists and isn't internal.
+// checkDeadLetterTopic checks that a consumer's dead-letter topic exists and isn't internal.
 func checkDeadLetterTopic(ctx context.Context, env settings.Env, topic string, c *configui.Check) {
 	cfg, err := setup.LoadKafka(env)
 	if err != nil {

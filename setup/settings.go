@@ -4,8 +4,8 @@
 //
 // The variables are declared here for the programs, the setup page (configui) and the docs
 // (configui/gendocs) to share. The Kafka variables both programs read are KafkaSection, in
-// kafka.go. The Inbound Connector's routes are JSON in one variable, described field by field in
-// routes.go. Add a new variable here, or there for a Kafka one, with its help text and check, then
+// kafka.go. The Inbound Connector's consumers are JSON in one variable, described field by field in
+// consumers.go. Add a new variable here, or there for a Kafka one, with its help text and check, then
 // run `make docs`.
 package setup
 
@@ -29,7 +29,7 @@ var Inbound = &settings.Program{
 		temporalSection,
 		networkSection,
 	},
-	Rules: append([]func(settings.Env) error{routesRule}, KafkaRules...),
+	Rules: append([]func(settings.Env) error{consumersRule}, KafkaRules...),
 }
 
 // Outbound is every environment variable the Outbound Connector (package kafka/outbound) reads
@@ -81,6 +81,6 @@ var InboundStatusInterval = settings.Define(settings.Variable{
 	Name:    "INBOUND_STATUS_INTERVAL",
 	Default: "5m",
 	Help: "When nothing has been delivered for this long, such as `5m` or `1h`, the Inbound Connector logs a " +
-		"status line for each route saying which partitions it has and when it last delivered, and again each interval " +
+		"status line for each consumer saying which partitions it has and when it last delivered, and again each interval " +
 		"after, so a quiet topic can be told apart from a stalled Inbound Connector. `0` to turn it off.",
 }, settings.Duration("INBOUND_STATUS_INTERVAL", 5*time.Minute))
